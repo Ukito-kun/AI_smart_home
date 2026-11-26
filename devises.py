@@ -1,16 +1,42 @@
+"""Модель «умного дома»: устройства, комнаты, команды и виртуальные часы.
+
+Слои:
+  * перечисления (Devices, Rooms, States, Verbs, ...) — словарь типов и команд;
+  * F — реестр типов, фабрика устройств и держатель комнат;
+  * Devs — базовый класс устройства: защищённые поля + единый вызов perform();
+  * VClock — ускоренные часы для симуляции.
+"""
 if True:                                      # для сворачивания. 6 строк выглядят немного громоздко
   import time, random, datetime                             # Для теста и тп
-  from abc import ABC, abstractclassmethod                  # Для шаблонных классов и невозможности создания их объектов.
-  from dataclasses import dataclass                         # Для создания классов данных вместо словарей
-  from enum import Enum, auto, IntEnum, global_enum,unique  # Для перечислений (состояния, типы, комнаты)   
-  from math import cos, sin, radians                        # Математические функции для симуляции погоды
-  from typing import NamedTuple, Literal, Any               # Для типизированных кортежей (структур данных)
+  from abc import ABC                                       # Базовый класс-маркер для Devs / OobjO
+  from enum import Enum, auto, IntEnum, IntFlag, unique     # Перечисления (состояния, типы, комнаты)
+  from math import cos, sin, radians, exp                   # Математические функции для симуляции погоды
+  from typing import Any, Callable                          # Произвольные значения и типы-фабрики
 
 ''' Ctrl + K, Ctrl + J;  Ctrl + K, Ctrl + 0'''
-def pr(state):print(state, type(state))
-def crt3_8(val:int) :
+def pr(state: Any) -> None:
+  """Быстрый отладочный вывод значения и его типа."""
+  print(state, type(state))
+
+def crt3_8(val: int) -> int:
+  """Нелинейное преобразование 8-битного канала (gamma-подобная кривая)."""
   return ((val + 1) * (val + 1) * val) >> 16
-def HUE(hue:int, brightness:int):
+
+def apply_brightness(rgb: tuple[int, int, int], brightness: int) -> tuple[int, int, int]:
+  """Применить яркость к цвету: crt3_8 задаёт кривую диммирования.
+
+  Каналы rgb уже гамма-корректированы; crt3_8(brightness) даёт коэффициент
+  яркости, поэтому 0 — чёрный, а 255 оставляет цвет без изменений.
+  """
+  duty = crt3_8(max(0, min(255, brightness))) / 255
+  return tuple(int(c * duty) for c in rgb)
+
+def HUE(hue: int, brightness: int) -> tuple[int, int, int]:
+  """Разложить оттенок hue (0..255) в тройку RGB.
+
+  brightness задаёт яркость результата через crt3_8: 0 — чёрный,
+  255 — исходный цвет без затемнения.
+  """
   while hue > 255:
     hue -= 255
   while hue < 0:
@@ -33,201 +59,354 @@ def HUE(hue:int, brightness:int):
   r = crt3_8(r)
   g = crt3_8(g)
   b = crt3_8(b)
-  return (r, g, b)
-def pogoda(t: int, r: int = 0, shift: int = 25):
+  return apply_brightness((r, g, b), brightness)
+
+def pogoda(t: int, r: int = 0, shift: int = 25) -> float | int:
   """Симуляция уличной температуры с помощью синусоид и косинусов.
 
-  График можно посмотреть в любом онлайн-калькуляторе по формуле: y = 1.5 *
-  (sin(x/40) + cos(x/20) + sin(x/8)) + 25
+  График можно посмотреть в любом онлайн-калькуляторе по формуле: 
+  y = 1.5 * (sin(x/40) + cos(x/20) + sin(x/8)) + 25
+  r — число знаков округления (0 = не округлять).
   """
   a, b = 3 / 2, 1 / 4
   temp = a * (sin(b * t / 10) + cos(b * t / 5) + sin(b * t / 2)) + shift
   return temp if not r else round(temp, r)
-def light(t: int, r: int = 0, shift: int = 0):
-  """Симуляция изменения уровня освещенности в течение времени."""
+
+def light(t: int, r: int = 0, shift: int = 0) -> float | int:
+  """Симуляция изменения уровня освещённости в течение времени."""
   a,b = 2.5, 3.82
   l_val = a * sin(t / b) + shift
   return l_val if not r else round(l_val, r)
 
-class SensorInfo(NamedTuple):
-  """Струкха данных для информации о датчике."""
+def boil_time(power: float, volume: float = 1.0, dtemp: float = 75) -> float:
+  """Секунды нагрева воды при мощности power (Вт), объём volume (л).
 
-  sensor_id: int
-  data: int
-  is_active: bool
-class DEVS(NamedTuple):
-  """Связка ID устройства и его типа."""
+  dtemp — перепад температуры в °C (по умолчанию 25→100 = 75), ведь стартовая
+  температура не всегда 25°C. Энергия = 4186 Дж/(кг·К) × объём × dtemp.
+  """
+  if power <= 0:
+    raise ValueError('Power must be positive')
+  return 4186 * volume * dtemp / power
 
-  device_is: int
-  dev_type: Device_type
 @unique
-class Months(IntEnum):
+class Months(IntEnum): 
   JAN = 1;     FEB = 2;      MARCH = 3;      APR = 4
   MAY = 5;     JUN = 6;      JUL = 7;        AUG = 8
   SEPT = 9;    OCT = 10;     NOV = 11;       DEC = 12
   @classmethod
-  def get_values(obj):
+  def get_values(obj: type[Enum]) -> list[str]:
     return [i.name for i in obj]
-@global_enum
+
+class RGBColor(IntFlag):
+  """Битовый цвет: 4 бита A R G B; 16 значений (8 обычных + 8 светлых).
+
+  B=0b0001, G=0b0010, R=0b0100, A=0b1000 (старший бит усиливает все каналы).
+  """
+  B = 0b0001;  G = 0b0010;  R = 0b0100;  A = 0b1000
+  Black = 0
+  Blue = B;  Green = G;  Cyan = G | B;  Red = R;  Magenta = R | B
+  Yellow = R | G;  Grey = R | G | B;  White = A | R | G | B
+  Light_Grey = A
+  Light_Blue = A | B;  Light_Green = A | G;  Light_Cyan = A | G | B
+  Light_Red = A | R;  Light_Magenta = A | R | B;  Light_Yellow = A | R | G
+  @classmethod
+  def get_values(obj: type[Enum]) -> list[str]:
+    return [i.name for i in obj]
+
+def rgb_from_flag(color: RGBColor) -> tuple[int, int, int]:
+  """Развернуть битовый цвет в (r, g, b); каждый канал [0;3]*85 → [0;255]."""
+  a = 1 if color & RGBColor.A else 0
+  def chan(bit: RGBColor) -> int:
+    return ((a << 1) | int(bool(color & bit))) * 85
+  return (chan(RGBColor.R), chan(RGBColor.G), chan(RGBColor.B))
+
 class Caffes(Enum):
   ESSPRESSO = auto();     DOUBLE_ESSPRESSO = auto();      AMERICANO = auto()
   RISTRETTO = auto();     CAPPUCCINO = auto();            LATTE = auto()
   FLAT_WHITE = auto();    MOCHACHINO = auto();            DECAF = auto()
   @classmethod
-  def get_values(obj):
+  def get_values(obj: type[Enum]) -> list[str]:
     return [i.name for i in obj]
-@global_enum
+
 class Devices(Enum):
   """Перечисление всех физических устройств умного дома."""
   SENSOR_TEMP = auto();   WINDOW = auto();    LED = auto()
   SOCKET = auto();        FAN = auto();       SMART_DOOR = auto()
   KOFFEE = auto();        KETTLE = auto();    RGB_LED = auto()
+  BOILER = auto();        STOVE = auto();     HEATER = auto()
+  WATER_BOILER = auto()
+  ELECTRIC_METER = auto();  GAS_METER = auto();  WATER_METER = auto()
   @classmethod
-  def get_values(obj):
+  def get_values(obj: type[Enum]) -> list[str]:
     return [i.name for i in obj]
-@global_enum
+
 class Rooms(Enum):
-  """Перечисление комнат в доме."""
+  """Перечисление типов комнат в доме (не путать с ключами реестра комнат)."""
   LIVING = auto();        BATHROOM = auto();      BEDROOM = auto()
   KITCHEN = auto();       STREET = auto();        HALLWAY = auto()
   @classmethod
-  def get_values(obj):
+  def get_values(obj: type[Enum]) -> list[str]:
     return [i.name for i in obj]
-@global_enum
+
 class States(Enum):
   """Возможные состояния устройств."""
   NON = auto()
   CLOSE = auto();       OPEN = auto()
   OFF = auto();         ON = auto()
   @classmethod
-  def get_values(obj):
+  def get_values(obj: type[Enum]) -> list[str]:
     return [i.name for i in obj]
+
 @unique
 class WindowOpened(Enum):
   CLOSED = 0      # Закрыто
-  MICRO_VTNT = 1  # Микропровертивание/щелевое проветр ивание
-  TILT = 2        # Откидное проветривание - сверху открвается 
+  MICRO_VTNT = 1  # Микропровертивание/щелевое проветривание
+  TILT = 2        # Откидное проветривание - сверху открЫвается
   TURN = 3        # Нараспашку. полностью открыто.
   @classmethod
-  def get_values(obj):
+  def get_values(obj: type[Enum]) -> list[str]:
     return [i.name for i in obj]
+
 class Verbs(Enum):
+  """Команды, которые можно отправить устройству через F.control()."""
   OPEN = auto(); CLOSE = auto(); ON = auto(); OFF = auto()
   HEATING = auto(); BOILING = auto(); SETCOLOR = auto()
   SETSPEED = auto(); LOCK = auto(); UNLOCK = auto()
-  SETBRIGHTNESS = auto()
+  SETBRIGHTNESS = auto(); MAKE_COFFEE = auto()
+  SETTEMPERATURE = auto(); SETLOAD = auto()
+  SETPOWER = auto(); SETVOLUME = auto()
+
+class Resource(IntEnum):
+  """Ресурс для счётчиков и тип питания/нагрева."""
+  ELECTRIC = 1   # электричество, кВт·ч
+  GAS = 2        # газ, м³
+  WATER = 3      # вода, литры (бытовая; отопительный контур замкнут)
+
+class HeaterMode(IntEnum):
+  """Какой отопительный прибор."""
+  RADIATOR = 1   # батарея
+  FLOOR = 2      # тёплый пол
+
+# Значение команды: состояние, число (яркость/скорость/температура),
+# RGB-тройка, строка (PIN двери), степень открытия окна, напиток, режим/ресурс.
+Value = (States | int | tuple[int, int, int] | str | WindowOpened | Caffes
+         | HeaterMode | Resource | RGBColor | None)
 
 class F:
-  db = {}
-  default = {}
-  app = {}
+  """Реестр устройств + фабрика + держатель комнат.
+
+  _db/_default — общие для всех экземпляров: сюда декоратором @F.reg пишутся
+  классы устройств и их состояния по умолчанию. _app — комнаты конкретного
+  дома: ключ — произвольное имя ('Kitchen', 'Bedroom1'), значение — тип
+  комнаты и словарь созданных устройств. Все три словаря скрыты от внешнего
+  кода: читать можно только через get_keys()/get_rooms()/pr(), а менять —
+  через явные методы reg_room/create/move_device/delete_device.
+  """
+  _db: dict[str, type[Devs]] = {}
+  _default: dict[str, States] = {}
+  _app: dict[str, dict[str, Any]] = {}
+  _clock: Any = None  # VClock для виртуальных суток счётчиков
+
   @classmethod
-  def get_keys(cls):
-    return [h for h in cls.db.keys()]
+  def get_keys(cls: type[F]) -> list[str]:
+    """Список зарегистрированных типов устройств."""
+    return [h for h in cls._db.keys()]
+
+  @staticmethod
+  def _check_placement(cls: type[Devs], room_type: Rooms) -> None:
+    """Проверить, что устройство допустимо в комнате этого типа."""
+    allowed = getattr(cls, '_allowed_rooms', None)
+    if allowed is not None and room_type not in allowed:
+      names = ', '.join(r.name for r in allowed)
+      raise ValueError(f'{cls.__name__}: можно разместить только в: {names}')
+
   @classmethod
-  def reg(cls, key, ds:States):
-    def decorator(subclass):
-      cls.db[key] = subclass
-      cls.default[key] = ds
+  def _resolve_key(cls, key: str) -> str:
+    """Найти ключ типа устройства без учёта регистра ('LED' → 'led')."""
+    for name in cls._db:
+      if name.lower() == key.lower():
+        return name
+    raise ValueError('Wrong key')
+
+  @classmethod
+  def reg(cls: type[F], key: str, ds: States) -> Callable[[type[Devs]], type[Devs]]:
+    """Зарегистрировать класс устройства под ключом key и его состояние по умолчанию."""
+    def decorator(subclass: type[Devs]) -> type[Devs]:
+      cls._db[key] = subclass
+      cls._default[key] = ds
       return subclass
     return decorator
-  def get_rooms(self):
-    return [h for h in self.app.keys()]
-  def reg_room(self, room:str, room_type:Rooms):
-    if not room in [h for h in self.app.keys()]:
-      self.app[room] = {
-        'kind': room_type, 
-        'lst': {}
-      }
-    else: 
+
+  def get_rooms(self) -> list[str]:
+    """Имена комнат, реально добавленных в этот дом (ключи реестра)."""
+    return [h for h in self._app.keys()]
+
+  def _resolve_room(self, room: str) -> str:
+    """Найти каноническое имя комнаты без учёта регистра."""
+    for name in self._app:
+      if name.lower() == room.lower():
+        return name
+    raise ValueError('Wrong room')
+
+  def _resolve_device(self, room: str, name: str) -> tuple[str, Devs]:
+    """Найти устройство в комнате без учёта регистра имени."""
+    room = self._resolve_room(room)
+    for key, dev in self._app[room]['lst'].items():
+      if key.lower() == name.lower():
+        return key, dev
+    raise ValueError('Wrong device')
+
+  def reg_room(self, room: str, room_type: Rooms) -> None:
+    """Добавить комнату с уникальным именем room заданного типа."""
+    if any(name.lower() == room.lower() for name in self._app):
       raise ValueError('Wrong room')
-  def pr(self):
-    for i in self.app.keys():
-      print(i, self.app[i])
-  def control(self, room:str, name:str, verb:Verbs, value:States | int | (int, int, int) | str | None):
-    dev = self.app.get(room).get('lst').get(name)
-    if (value is None):
-      if dev in (KETTLE, SENSOR_TEMP):
-        pass
-      else: raise ValueError('Wrong new status')
-    if not room in [h for h in self.app.keys()]:
-      raise ValueError('Wrong room')
-    match verb:
-      case Verbs.OPEN | Verbs.CLOSE: 
-        if dev.device is SMART_DOOR:
-          if type(value) is str:
-            if verb is Verbs.OPEN:
-              dev.Open(value)
-            else: 
-              dev.Close(value)
-          else: raise TypeError('DOOR need str value')
-        elif dev.device is WINDOW:
-          if verb is Verbs.OPEN:
-            dev.Open()
-          else: 
-            dev.Close()
-      case Verbs.OFF | Verbs.ON: 
-        if verb is Verbs.OFF:
-          dev.OFF
-        elif verb is Verbs.ON:
-          if dev.device is FAN:
-            if type(value) is int:
-              dev.set_speed(value)
-            else: raise TypeError('FAN need int value')
-          elif dev.device is LED:
-            print('IS GOOD')
-            if type(value) is int:
-              dev.set_brightness(value)
-            else: raise TypeError('LED need int value')
-      case Verbs.HEATING | Verbs.BOILING: 
-        if dev.device is KETTLE:
-          if verb is Verbs.HEATING:
-            if type(value) is int:
-              dev.heating(value)
-            else: raise TypeError('HEATING need int value')
-          elif verb is Verbs.BOILING:
-            dev.boiling()
-        else: raise AttributeError(f'\'{dev}\' object has no attribute \'{verb}\'')
-      case Verbs.SETCOLOR: 
-        if dev.device is RGB_LED:
-          if type(value) is tuple:
-            if type(value[0]) == type(value[1]) == type(value[2]) == int:
-              dev.set_color(value)
-            else: raise TypeError('SETCOLOR need tuple with 3 int (int, int, int)')
-      case Verbs.SETBRIGHTNESS: 
-        if dev.device is LED:
-          if type(value) is int:
-            dev.set_brightness(value)
-          else: raise TypeError('SETBRIGHTNESS need int value')
-        else: raise AttributeError(f'\'{dev}\' object has no attribute \'SETBRIGHTNESS\'')
-      case Verbs.SETSPEED: 
-        if dev.device is FAN:
-          if type(value) is int:
-            dev.set_brightness(value)
-          else: raise TypeError('SETSPEED need int value')
-        else: raise AttributeError(f'\'{dev}\' object has no attribute \'SETSPEED\'')
-      case Verbs.LOCK | Verbs.UNLOCK: 
-        if dev.device is SMART_DOOR:
-          if type(value) is str:
-            if verb is Verbs.LOCK:
-              dev.Lock(value)
-            elif verb is Verbs.UNLOCK:
-              dev.Unlock(value)
-          else: raise TypeError('door need str value - pin')
-        else: raise AttributeError(f'\'{dev}\' object has no attribute \'{verb}\'')
-  def create(self, key:str, name:str, room:str, state:States = States.NON):
-    if not room in [h for h in self.app.keys()]:
-      raise ValueError('Wrong room')
-    
+    self._app[room] = {
+      'kind': room_type,
+      'lst': {}
+    }
+
+  def delete_room(self, room: str) -> None:
+    """Удалить пустую комнату (с устройствами сначала нужно разобраться)."""
+    room = self._resolve_room(room)
+    if self._app[room]['lst']:
+      raise ValueError('Room is not empty')
+    del self._app[room]
+
+  def get_device_names(self, room: str) -> tuple[str, ...]:
+    """Имена устройств в комнате (только чтение)."""
+    room = self._resolve_room(room)
+    return tuple(self._app[room]['lst'].keys())
+
+  def get_devices(self, room: str) -> tuple[Devs, ...]:
+    """Устройства комнаты в порядке добавления (только чтение)."""
+    room = self._resolve_room(room)
+    return tuple(self._app[room]['lst'].values())
+
+  def render(self) -> list[str]:
+    """Вернуть псевдотаблицу комнат и устройств списком строк (для терминала)."""
+    names = [n for data in self._app.values() for n, d in data['lst'].items()
+             if not isinstance(d, meter)]  # счётчики скрыты
+    width = max((len(n) for n in names), default=4) + 2
+    lines = [Devs.header(width)]
+    for room, data in self._app.items():
+      devices = [(n, d) for n, d in data['lst'].items()
+                 if not isinstance(d, meter)]  # счётчики не показываем
+      lines.append(room)
+      for name, dev in devices:
+        lines.append(f'  {name + ":":^{width}} | {dev}')
+    return lines
+
+  def pr(self) -> None:
+    """Печатать псевдотаблицу в обычный stdout."""
+    for line in self.render():
+      print(line)
+
+  def control(self, room: str, name: str, verb: Verbs, value: Value = None) -> Any:
+    """Отправить команду устройству: диспетчер только находит объект и делегирует."""
+    _, dev = self._resolve_device(room, name)
+    return dev.perform(verb, value)
+
+  def create(self, key: str, name: str, room: str, state: States = States.NON,
+             **options: Any) -> Devs:
+    """Создать устройство типа key в комнате room под именем name.
+
+    Ключ room ('Kitchen') передаётся в конструктор как room_key и используется
+    только при выводе: в таблице видно 'Kitchen' — ключ из реестра, а не член
+    перечисления Rooms.KITCHEN. Сам Rooms.KITCHEN остаётся в _room и нужен
+    логике устройства (например, проверке Rooms.STREET у датчика).
+
+    **options передаются в конструктор (mode=..., source=..., boiler=...).
+    boiler='b1' — имя котла: F находит объект и передаёт ссылку.
+    """
+    key = self._resolve_key(key)
+    room = self._resolve_room(room)
+    self._check_placement(self._db[key], self._app[room]['kind'])
+    if any(existing.lower() == name.lower() for existing in self._app[room]['lst']):
+      raise ValueError('Device already exists')
+
     if state is States.NON:
-      state = self.default.get(key)
+      state = self._default.get(key)
       if state is None:
         raise ValueError('Wrong key')
-    c = self.db.get(key)(self.app.get(room).get('kind', None))
-    if c is None:
-      raise ValueError('Wrong key, room or state')
-    self.app[room]['lst'][name] = c
+
+    boiler_key = options.pop('boiler', None)
+    if boiler_key is not None:
+      options['boiler'] = self._find_device(boiler_key, kind=boiler)  # noqa: F821 — класс ниже
+
+    c = self._db.get(key)(self._app.get(room).get('kind', None), state, room_key=room, **options)
+    c._set('_home', self)                      # устройство знает свой дом
+    c._set('_name', name)                      # собственное имя для вывода
+    self._app[room]['lst'][name] = c
     return c
+
+  def _find_device(self, name: str, kind: type | None = None) -> Devs:
+    """Найти устройство по имени во всех комнатах (регистронезависимо)."""
+    for room_data in self._app.values():
+      for key, dev in room_data['lst'].items():
+        if key.lower() == name.lower() and (kind is None or isinstance(dev, kind)):
+          return dev
+    raise ValueError('Wrong device')
+
+  def move_device(self, room: str, name: str, new_room: str,
+                  new_name: str | None = None) -> Devs:
+    """Перенести устройство в другую комнату, при желании переименовав его."""
+    room = self._resolve_room(room)
+    new_room = self._resolve_room(new_room)
+    name, dev = self._resolve_device(room, name)
+    self._check_placement(type(dev), self._app[new_room]['kind'])
+    target_name = new_name or name
+    if target_name in self._app[new_room]['lst']:
+      raise ValueError('Device already exists')
+
+    del self._app[room]['lst'][name]
+    self._app[new_room]['lst'][target_name] = dev
+    dev._relocate(self._app[new_room]['kind'], new_room)
+    dev._set('_name', target_name)
+    return dev
+
+  def delete_device(self, room: str, name: str) -> Devs | None:
+    """Удалить устройство из комнаты и вернуть его (или None, если нет)."""
+    name, dev = self._resolve_device(room, name)
+    room = self._resolve_room(room)
+    removed = self._app[room]['lst'].pop(name, None)
+    self._detach_boiler(dev)   # не оставлять висячие ссылки у нагревателей
+    return removed
+
+  def _detach_boiler(self, boiler_dev: Devs) -> None:
+    """Убрать ссылку на удалённый котёл у всех нагревателей."""
+    for room_data in self._app.values():
+      for other in room_data['lst'].values():
+        if getattr(other, '_boiler', None) is boiler_dev:
+          other._set('_boiler', None)
+
+  def set_clock(self, clock: Any) -> None:
+    """Привязать VClock для учёта виртуальных суток счётчиков."""
+    self._clock = clock
+
+  def _current_day(self) -> 'datetime.date':
+    """Текущая дата (виртуальная, если привязаны часы)."""
+    if self._clock is not None:
+      return self._clock.get_current_time().date()
+    return datetime.date.today()
+
+  def consume(self, resource: Resource, amount: float) -> None:
+    """Списать ресурс на первый счётчик нужного типа; без счётчика — тихо."""
+    if amount <= 0:
+      return
+    for room_data in self._app.values():
+      for dev in room_data['lst'].values():
+        if isinstance(dev, meter) and dev.resource is resource:  # noqa: F821 — класс ниже
+          dev.add(amount, self._current_day())
+          return
+
+  def meters(self, resource: Resource | None = None) -> tuple[Devs, ...]:
+    """Счётчики (опционально отфильтрованные по ресурсу)."""
+    out = []
+    for room_data in self._app.values():
+      for dev in room_data['lst'].values():
+        if isinstance(dev, meter) and (resource is None or dev.resource is resource):  # noqa: F821
+          out.append(dev)
+    return tuple(out)
 
 '''lst = [{
   'Depiction': '1 kitchen, 1 bedroom, 1 bathroom',
@@ -241,243 +420,956 @@ class F:
   'lst': []
   } }]
 '''
+
 class Devs(ABC):
-  """Класс устройства умного дома.
-  Используем init=False, чтобы написать собственный конструктор для
-  инкапсуляции (приватизации) полей через двойное подчеркивание.
+  """Базовый класс устройства умного дома.
+
+  Поля хранятся с одним подчёркиванием — наследники могут менять их через
+  защищённый _set(). Внешний код видит только read-only свойства и не может
+  присвоить поле напрямую: __setattr__ это запрещает.
   """
-  _room: Rooms  # Комната, в которой находится устройство
-  _device: Devices  # Тип устройства
-  _state: States  # Текущее состояние устройства
-  @abstractclassmethod
-  def __init__(self, room: Rooms, device: Devices, state: States = States.NON):
-    pass
-  # Свойства (геттеры) для безопасного чтения закрытых (private) полей извне
+  _room: Rooms        # Тип комнаты, важен для логики (например, улица)
+  _room_key: str | None = None  # Имя комнаты в реестре, нужно только для вывода
+  _name: str | None = None      # Имя устройства внутри комнаты
+  _home: Any = None             # Ссылка на F (дом); для списания ресурсов
+  _device: Devices    # Тип устройства
+  _state: States      # Текущее состояние
+  _verbs: frozenset[Verbs] = frozenset()  # Команды, которые понимает устройство
+  _allowed_rooms: frozenset[Rooms] | None = None  # Где устройство можно разместить
+
+  def __setattr__(self, name: str, value: Any) -> None:
+    """Запретить обычное присваивание: state и прочие поля только для чтения."""
+    raise AttributeError(f'{type(self).__name__}: атрибут {name!r} только для чтения; используйте _set()')
+
+  def _set(self, name: str, value: Any) -> None:
+    """Защищённая запись для конструкторов и методов наследников."""
+    object.__setattr__(self, name, value)
+
+  def _relocate(self, room: Rooms, room_key: str) -> None:
+    """Вызывается только F.move_device() при переносе устройства."""
+    self._set('_room', room)
+    self._set('_room_key', room_key)
+
+  def _consume(self, resource: Resource, amount: float) -> None:
+    """Списать ресурс через дом (счётчики), если дом известен."""
+    if amount > 0 and self._home is not None:
+      self._home.consume(resource, amount)
+
+  def perform(self, verb: Verbs, value: Value = None) -> Any:
+    """Единая точка выполнения команды: проверка + вызов _do_<команда>()."""
+    if verb not in self._verbs:
+      raise AttributeError(f'{self._device.name}: команда {verb.name} не поддерживается')
+    handler = getattr(self, f'_do_{verb.name.lower()}', None)
+    if handler is None:
+      raise AttributeError(f'{type(self).__name__}: нет обработчика _do_{verb.name.lower()}')
+    return handler(value)
+
+  # Свойства (геттеры) для безопасного чтения закрытых полей извне
   @property
   def state(self) -> States:
     return self._state
+
   @property
   def room(self) -> Rooms:
     return self._room
+
+  @property
+  def room_key(self) -> str | None:
+    """Имя комнаты в реестре (например, 'Kitchen'), если оно известно."""
+    return self._room_key
+
   @property
   def device(self) -> Devices:
     return self._device
+
+  @property
+  def name(self) -> str | None:
+    """Имя устройства внутри комнаты, если известно."""
+    return self._name
+
+  @property
+  def verbs(self) -> frozenset[Verbs]:
+    """Команды, которые понимает устройство (для универсальной симуляции)."""
+    return self._verbs
+
+  @classmethod
+  def header(cls, width: int = 8) -> str:
+    """Заголовок псевдотаблицы с теми же ширинами колонок, что и __str__."""
+    return f'  {"NAME":^{width}} | {"ROOM":^10} | {"DEVICE":^12} | {"STATE":^10} | {"OTHERS":<24}'
+
+  def _extra(self) -> str:
+    """Дополнительная колонка таблицы; по умолчанию пустая."""
+    return ''
+
   def __str__(self) -> str:
     """Красивое строковое представление объекта для удобного вывода в лог."""
-    return f"{self._room.name:^10} | {self._device.name:^12} | {self._state.name:^10} |"
+    room_name = self._room_key or getattr(self._room, 'name', str(self._room))
+    return f'{room_name:^10} | {self._device.name:^12} | {self._state.name:^10} | {self._extra():<24}'
 
 @F.reg('door', ds=States.CLOSE)
 class door(Devs):
+  """Умная дверь: открывается/закрывается и запирается на PIN."""
   _device = Devices.SMART_DOOR
+  _verbs = frozenset({Verbs.OPEN, Verbs.CLOSE, Verbs.LOCK, Verbs.UNLOCK})
   _locked: bool = False
   _pin: str
-  def __init__(self, room: Rooms, pin:str = '1234', state: States = States.CLOSE):
+
+  def __init__(self, room: Rooms, state: States = States.CLOSE, pin: str = '1234',
+               room_key: str | None = None) -> None:
     if state is States.NON:
       state = States.CLOSE
     if state not in (States.OPEN, States.CLOSE):
       raise AttributeError(f'Invalid type: {self._device} cannot be {state}ed')
-    object.__setattr__(self, '_state', state)
-    object.__setattr__(self, '_room', room)
-    object.__setattr__(self, '_pin', pin)
-  def change_pin(self, last_pin:str, new_pin:str) -> bool:
+    self._set('_state', state)
+    self._set('_room', room)
+    self._set('_room_key', room_key)
+    self._set('_pin', pin)
+    self._set('_locked', False)
+
+  def change_pin(self, last_pin: str, new_pin: str) -> bool:
+    """Сменить PIN, если совпадает старый."""
     if last_pin == self._pin:
-      object.__setattr__(self, '_pin', new_pin)
-      return 1
-    return 0
-  def Open(self, pin:str = '') -> bool:
-    if not self._locked or (pin == self._pin and self._locked):
-      object.__setattr__(self, '_state', States.OPEN)
-      return 1
-    return 0
-  def Close(self, pin:str = '') -> bool:
-    if not self._locked or (pin == self._pin and self._locked):
-      object.__setattr__(self, '_state', States.CLOSE)
-      return 1
-    return 0
-  def Lock(self, pin:str = '') -> bool:
-    if pin == self._pin and (not self._locked):
-      object.__setattr__(self, '_locked', True)
-      return 1
-    return 0
-  def Unlock(self, pin:str = '') -> bool:
-    if pin == self._pin and (not self._locked):
-      object.__setattr__(self, '_locked', False)
-      return 1
-    return 0
-  def __str__(self) -> str:
-    return f"{self._room.name:^10} | {self._device.name:^12} | {self._state.name:^10} | {'locked' if self._locked else 'unlocked'}"
+      self._set('_pin', new_pin)
+      return True
+    return False
+
+  def _do_open(self, value: Value = None) -> bool:
+    if value is not None and not isinstance(value, str):
+      raise TypeError('DOOR need str value')
+    if not self._locked or value == self._pin:
+      self._set('_state', States.OPEN)
+      return True
+    return False
+
+  def _do_close(self, value: Value = None) -> bool:
+    if value is not None and not isinstance(value, str):
+      raise TypeError('DOOR need str value')
+    if not self._locked or value == self._pin:
+      self._set('_state', States.CLOSE)
+      return True
+    return False
+
+  def _do_lock(self, value: Value = None) -> bool:
+    if not isinstance(value, str) or value != self._pin:
+      raise TypeError('door need str value - pin')
+    if not self._locked:
+      self._set('_locked', True)
+      return True
+    return False
+
+  def _do_unlock(self, value: Value = None) -> bool:
+    if not isinstance(value, str) or value != self._pin:
+      raise TypeError('door need str value - pin')
+    if self._locked:
+      self._set('_locked', False)
+      return True
+    return False
+
+  def _extra(self) -> str:
+    return 'locked' if self._locked else 'unlocked'
+
 @F.reg('window', ds=States.CLOSE)
 class window(Devs):
-  _openedstate = WindowOpened.CLOSED
+  """Окно: четыре степени открытия от CLOSED до TURN."""
   _device = Devices.WINDOW
-  def __init__(self, room: Rooms, state: States = States.CLOSE):
+  _verbs = frozenset({Verbs.OPEN, Verbs.CLOSE})
+  _openedstate: WindowOpened = WindowOpened.CLOSED
+
+  def __init__(self, room: Rooms, state: States = States.CLOSE,
+               room_key: str | None = None) -> None:
     if state not in (States.CLOSE, States.OPEN):
       raise AttributeError(f'Invalid type: {self._device} cannot be {state}ed')
-    if state is States.OPEN:
-       object.__setattr__(self, '_openedstate', WindowOpened.TURN)
-    object.__setattr__(self, '_state', state)
-    object.__setattr__(self, '_room', room)
-    # print(self._room, self._state)
-  def Open(self, val_of_open: WindowOpened = WindowOpened.TURN) -> bool:
-    object.__setattr__(self, '_openedstate', val_of_open)
-    object.__setattr__(self, '_state', States.OPEN)
-    return 1
-  def Close(self) -> bool:
-    object.__setattr__(self, '_openedstate', WindowOpened.CLOSED)
-    object.__setattr__(self, '_state', States.CLOSE)
-    return 1
-  def _str__(self) -> str:
-    return f"{self._room:^10} | {self._device.name:^12} | {self._state.name:^10} | {self._openedstate.name:^10}"
+    opened = WindowOpened.TURN if state is States.OPEN else WindowOpened.CLOSED
+    self._set('_state', state)
+    self._set('_room', room)
+    self._set('_room_key', room_key)
+    self._set('_openedstate', opened)
+
+  def _do_open(self, value: Value = None) -> bool:
+    """Открыть окно; value — желаемая степень открытия (по умолчанию TURN)."""
+    if value is None:
+      value = WindowOpened.TURN
+    if not isinstance(value, WindowOpened):
+      raise TypeError('WINDOW need WindowOpened value')
+    self._set('_openedstate', value)
+    self._set('_state', States.OPEN)
+    return True
+
+  def _do_close(self, value: Value = None) -> bool:
+    self._set('_openedstate', WindowOpened.CLOSED)
+    self._set('_state', States.CLOSE)
+    return True
+
+  def _extra(self) -> str:
+    return f'{self._openedstate.name:^10}'
+
 @F.reg('coffee', ds=States.NON)
 class coffe(Devs):
+  """Кофемашина: варит напитки, расходуя зерна и молоко."""
   _device = Devices.KOFFEE
-  _state:States = States.NON
-  def __init__(self, room:Rooms, *args):
-    object.__setattr__(self, '_room', room)
-  def make_coffee(self, cafe:Caffes):
-    time.sleep(2)
-    return 1
+  _allowed_rooms = frozenset({Rooms.KITCHEN})  # кофемашина — только на кухне
+  _verbs = frozenset({Verbs.MAKE_COFFEE})
+  _state: States = States.NON
+  _DEFAULT_CAFE: Caffes = Caffes.LATTE  # Латте — напиток по умолчанию
+  _MILK: dict[Caffes, int] = {           # Расход молока на чашку, мл
+    Caffes.ESSPRESSO: 0, Caffes.DOUBLE_ESSPRESSO: 0,
+    Caffes.AMERICANO: 0, Caffes.RISTRETTO: 0, Caffes.DECAF: 0,
+    Caffes.CAPPUCCINO: 100, Caffes.LATTE: 150,
+    Caffes.FLAT_WHITE: 100, Caffes.MOCHACHINO: 120,
+  }
+
+  def __init__(self, room: Rooms, state: States = States.NON,
+               room_key: str | None = None) -> None:
+    self._set('_room', room)
+    self._set('_room_key', room_key)
+    self._set('_state', state)
+    self._set('_beans', 20)   # порции кофейных зёрен
+    self._set('_milk', 1000)  # мл молока
+
+  @classmethod
+  def default_cafe(cls) -> Caffes:
+    """Напиток по умолчанию, если команда пришла без аргумента."""
+    return cls._DEFAULT_CAFE
+
+  @classmethod
+  def menu(cls) -> list[tuple[str, int, int]]:
+    """Меню: (напиток, порции зёрен, мл молока) — расходы не разойдутся с кодом."""
+    return [(cafe.name, 2 if cafe is Caffes.DOUBLE_ESSPRESSO else 1, milk)
+            for cafe, milk in cls._MILK.items()]
+
+  def _do_make_coffee(self, value: Value = None) -> bool:
+    """Сварить напиток; None (или неверный тип) означает латте."""
+    cafe = value if isinstance(value, Caffes) else self._DEFAULT_CAFE
+    beans = 2 if cafe is Caffes.DOUBLE_ESSPRESSO else 1
+    milk = self._MILK[cafe]
+    if self._beans < beans:
+      raise ValueError('Нет кофейных зёрен')
+    if self._milk < milk:
+      raise ValueError('Нет молока')
+    self._set('_beans', self._beans - beans)
+    self._set('_milk', self._milk - milk)
+    return True
+
+  def refill(self, beans: int = 0, milk: int = 0) -> None:
+    """Пополнить запасы: зерна в порциях, молоко в мл."""
+    self._set('_beans', self._beans + max(0, beans))
+    self._set('_milk', self._milk + max(0, milk))
+
+  @property
+  def ingredients(self) -> tuple[int, int]:
+    """Остатки: (порции зёрен, мл молока)."""
+    return (self._beans, self._milk)
+
+  def _extra(self) -> str:
+    return f'beans: {self._beans} | milk: {self._milk}'
+
 @F.reg('kettle', ds=States.NON)
 class kettle(Devs):
+  """Чайник: нагрев до температуры и кипячение (без блокирующего sleep)."""
   _device = Devices.KETTLE
-  _state = States.NON
-  def __init__(self, room:Rooms, *args):
-    object.__setattr__(self, '_room', room)
-  def boiling(self):
-    time.sleep(45)
-    return 1
-  def heating(self, temp):
-    time.sleep(temp-25)
-    return 1
-@F.reg('rgb_led', ds=States.OFF)
-class rgb_led(Devs):
-  _device = Devices.RGB_LED
-  _r:int = 0
-  _g:int = 0
-  _b:int = 0
-  def __init__(self, room:Rooms, state:States = States.OFF):
-    object.__setattr__(self, '_state', state)
-    object.__setattr__(self, '_room', room)
-  def __str__(self) -> str:
-    return f"{self._room:^10} | {self._device.name:^12} | {self._state.name:^10} | rgb: {self._r}, {self._g}, {self._b}"
-  def hue(self, Hue:int, brightness:int):
-    r, g, b = HUE(Hue, brightness)
-    object.__setattr__(self, '_r', r)
-    object.__setattr__(self, '_g', g)
-    object.__setattr__(self, '_b', b)
-    return 1
-  def rgb(self, r:int, g:int, b:int):
-    object.__setattr__(self, '_r', r)
-    object.__setattr__(self, '_g', g)
-    object.__setattr__(self, '_b', b)
-    return 1
-  def set_color(self, rgb:tuple | list):
-    if type(rgb[0]) == type(rgb[1]) == type(rgb[2]) == int:
-      object.__setattr__(self, '_r', rgb[0])
-      object.__setattr__(self, '_g', rgb[1])
-      object.__setattr__(self, '_b', rgb[2])
-      return 1
-    raise TypeError('Func rgb need tuple with 3 int (int, int, int)')
+  _allowed_rooms = frozenset({Rooms.KITCHEN})  # чайник — только на кухне
+  _verbs = frozenset({Verbs.HEATING, Verbs.BOILING, Verbs.SETPOWER, Verbs.SETVOLUME})
+  _state: States = States.NON
+  _power: int = 2200          # Вт
+  _volume: float = 1.0        # литры
+  _start_temp: int = 25       # °C, текущая температура воды
+  _target_temp: int = 100     # °C, целевая температура
+
+  def __init__(self, room: Rooms, state: States = States.NON,
+               room_key: str | None = None, power: int = 2200,
+               volume: float = 1.0, start_temp: int = 25) -> None:
+    self._set('_room', room)
+    self._set('_room_key', room_key)
+    self._set('_state', state)
+    self._set('_power', power)
+    self._set('_volume', volume)
+    self._set('_start_temp', start_temp)
+
+  @property
+  def power(self) -> int:
+    """Мощность нагревательного элемента, Вт."""
+    return self._power
+
+  @property
+  def volume(self) -> float:
+    """Объём воды, литры."""
+    return self._volume
+
+  @property
+  def start_temp(self) -> int:
+    """Текущая стартовая температура воды, °C."""
+    return self._start_temp
+
+  def _do_setpower(self, value: Value = None) -> bool:
+    if not isinstance(value, int) or value <= 0:
+      raise TypeError('SETPOWER need positive int value')
+    self._set('_power', value)
+    return True
+
+  def _do_setvolume(self, value: Value = None) -> bool:
+    if not isinstance(value, (int, float)) or value <= 0:
+      raise TypeError('SETVOLUME need positive number value')
+    self._set('_volume', float(value))
+    return True
+
+  def _refresh_start_temp(self) -> None:
+    """Перед командой стартовая температура случайна: 25 + rnd(-2, 30)."""
+    self._set('_start_temp', round(25 + random.uniform(-2, 30)))
+
+  def _do_heating(self, value: Value = None) -> str:
+    if not isinstance(value, int):
+      raise TypeError('HEATING need int value')
+    self._refresh_start_temp()
+    dtemp = max(0, value - self._start_temp)
+    seconds = boil_time(self._power, self._volume, dtemp)
+    kwh = self._power / 1000 * (seconds / 3600)
+    self._consume(Resource.ELECTRIC, kwh)
+    self._consume(Resource.WATER, self._volume)
+    return f'Нагрев до {value}°C займёт {seconds:.0f} с'
+
+  def _do_boiling(self, value: Value = None) -> str:
+    self._refresh_start_temp()
+    dtemp = max(0, self._target_temp - self._start_temp)
+    seconds = boil_time(self._power, self._volume, dtemp)
+    kwh = self._power / 1000 * (seconds / 3600)
+    self._consume(Resource.ELECTRIC, kwh)
+    self._consume(Resource.WATER, self._volume)
+    return f'Кипячение займёт {seconds:.0f} с'
+
+  def _extra(self) -> str:
+    return f'{self._power} Вт | {self._volume:g} л | {self._start_temp}°C'
+
 class OobjO(Devs, ABC):
-  def __init__(self, room: Rooms, state: States = States.OFF):
+  """Общий предок для устройств с парой состояний ON/OFF."""
+  _verbs = frozenset({Verbs.ON, Verbs.OFF})
+
+  def __init__(self, room: Rooms, state: States = States.OFF,
+               room_key: str | None = None) -> None:
     if state not in (States.ON, States.OFF):
       raise AttributeError(f'Invalid type: {self._device} cannot be {state}ed')
-    object.__setattr__(self, '_room', room)
-    object.__setattr__(self, '_state', state)
-  def Off(self) -> bool:
-    object.__setattr__(self, '_state', States.OFF)
-    return 1
-  def On(self) -> bool:
-    object.__setattr__(self, '_state', States.ON)
-    return 1
+    self._set('_room', room)
+    self._set('_room_key', room_key)
+    self._set('_state', state)
+
+  def _do_off(self, value: Value = None) -> bool:
+    self._set('_state', States.OFF)
+    return True
+
+  def _do_on(self, value: Value = None) -> bool:
+    self._set('_state', States.ON)
+    return True
+
 @F.reg('led', ds=States.OFF)
 class led(OobjO):
+  """Лампа с регулируемой яркостью."""
   _device = Devices.LED
-  _brightness:int = 0
-  def set_brightness(self, brightness:int):
-    self.On()
-    object.__setattr__(self, '_brightness', brightness)
-  def __str__(self) -> str:
-    return f"{self._room.name:^10} | {self._device.name:^12} | {self._state.name:^10} | {self._brightness:^10}" 
+  _brightness: int = 0
+  _verbs = OobjO._verbs | {Verbs.SETBRIGHTNESS}
+
+  def __init__(self, room: Rooms, state: States = States.OFF,
+               room_key: str | None = None) -> None:
+    super().__init__(room, state, room_key)
+    self._set('_brightness', 0)
+
+  def _do_on(self, value: Value = None) -> bool:
+    super()._do_on(value)
+    # ON с числом — старый способ задать яркость: F.control(..., ON, 100)
+    if isinstance(value, int):
+      return self._do_setbrightness(value)
+    return True
+
+  def _do_setbrightness(self, value: Value = None) -> bool:
+    if not isinstance(value, int):
+      raise TypeError('SETBRIGHTNESS need int value')
+    self._do_on()
+    self._set('_brightness', max(0, min(255, value)))
+    return True
+
+  def _extra(self) -> str:
+    return f'{self._brightness:^10}'
+
+@F.reg('rgb_led', ds=States.OFF)
+class rgb_led(led):
+  """RGB-светодиод: обычная лампа + цвет и диммирование через crt3_8."""
+  _device = Devices.RGB_LED
+  _verbs = led._verbs | {Verbs.SETCOLOR}
+  _base: tuple[int, int, int] = (0, 0, 0)  # Цвет до применения яркости
+
+  def __init__(self, room: Rooms, state: States = States.OFF,
+               room_key: str | None = None) -> None:
+    super().__init__(room, state, room_key)
+    # led стартует с нулевой яркостью, RGB-диоду нужна полная
+    self._set('_brightness', 255)
+    self._set('_base', (0, 0, 0))
+
+  @property
+  def color(self) -> tuple[int, int, int]:
+    """Текущий цвет с учётом яркости; пересчитывается при каждом чтении."""
+    return apply_brightness(self._base, self._brightness)
+
+  def _do_setcolor(self, value: Value = None) -> bool:
+    if isinstance(value, RGBColor):
+      rgb = rgb_from_flag(value)                    # битовый цвет → (r,g,b)
+    elif (isinstance(value, (tuple, list)) and len(value) == 3
+          and all(isinstance(c, int) for c in value)):
+      rgb = tuple(value)
+    else:
+      raise TypeError('SETCOLOR need (int,int,int) or RGBColor')
+    rgb = tuple(max(0, min(255, c)) for c in rgb)   # зажимаем каналы в [0; 255]
+    self._set('_base', rgb)
+    return True
+
+  def hue(self, Hue: int, brightness: int) -> bool:
+    """Задать оттенок и яркость: база полная, диммирование применяется отдельно."""
+    self._set('_base', HUE(Hue, 255))
+    self._set('_brightness', max(0, min(255, brightness)))
+    return True
+
+  def rgb(self, r: int, g: int, b: int) -> bool:
+    """Задать базовый цвет прямой тройкой RGB."""
+    self._set('_base', (r, g, b))
+    return True
+
+  def _extra(self) -> str:
+    r, g, b = self.color
+    return f'rgb: {r}, {g}, {b} @ {self._brightness}'
+
 @F.reg('fan', ds=States.OFF)
 class fan(OobjO):
+  """Вентилятор с регулируемой скоростью."""
   _device = Devices.FAN
-  _speed:int = 0
-  def set_speed(self, speed:int):
-    object.__setattr__(self, '_speed', speed)
-    return 1
-  def __str__(self) -> str:
-    return f"{self._room.name:^10} | {self._device.name:^12} | {self._state.name:^10} | {self._speed:^10}"
+  _speed: int = 0
+  _verbs = OobjO._verbs | {Verbs.SETSPEED}
+
+  def __init__(self, room: Rooms, state: States = States.OFF,
+               room_key: str | None = None) -> None:
+    super().__init__(room, state, room_key)
+    self._set('_speed', 0)
+
+  def _do_on(self, value: Value = None) -> bool:
+    super()._do_on(value)
+    # ON с числом — старый способ задать скорость
+    if isinstance(value, int):
+      return self._do_setspeed(value)
+    return True
+
+  def _do_setspeed(self, value: Value = None) -> bool:
+    if not isinstance(value, int):
+      raise TypeError('SETSPEED need int value')
+    self._set('_speed', value)
+    return True
+
+  def _extra(self) -> str:
+    return f'{self._speed:^10}'
+
 @F.reg('socket', ds=States.OFF)
 class socket(OobjO):
+  """Розетка: ON/OFF + напряжение, ток, максимальная мощность и подключение нагрузки."""
   _device = Devices.SOCKET
+  _verbs = OobjO._verbs | {Verbs.SETLOAD}
+  _voltage: int = 220        # В
+  _max_current: float = 16.0  # А
+  _current: float = 0.0      # А, текущая нагрузка
+
+  def __init__(self, room: Rooms, state: States = States.OFF,
+               room_key: str | None = None, voltage: int = 220,
+               max_current: float = 16.0) -> None:
+    super().__init__(room, state, room_key)
+    self._set('_voltage', voltage)
+    self._set('_max_current', max_current)
+    self._set('_current', 0.0)
+
+  @property
+  def voltage(self) -> int:
+    return self._voltage
+
+  @property
+  def current(self) -> float:
+    return self._current
+
+  @property
+  def max_current(self) -> float:
+    return self._max_current
+
+  @property
+  def max_power(self) -> float:
+    """Максимальная мощность = напряжение × максимальный ток, Вт."""
+    return self._voltage * self._max_current
+
+  @property
+  def load(self) -> float:
+    """Текущая подключённая мощность, Вт."""
+    return self._current * self._voltage
+
+  def _do_setload(self, value: Value = None) -> bool:
+    """Подключить нагрузку power (Вт): ток = P/U, проверка превышения максимума."""
+    if not isinstance(value, (int, float)) or value < 0:
+      raise TypeError('SETLOAD need non-negative number (watts)')
+    current = value / self._voltage
+    if current > self._max_current:
+      raise ValueError(f'Превышение максимального тока {self._max_current} А')
+    self._set('_current', current)
+    return True
+
+  def _do_off(self, value: Value = None) -> bool:
+    super()._do_off(value)
+    self._set('_current', 0.0)
+    return True
+
+  def _extra(self) -> str:
+    ratio = (self._current / self._max_current * 100) if self._max_current else 0
+    return f'U={self._voltage}В | I={self._current:.2f}А | I/Im={ratio:.0f}%'
+
+@F.reg('water_boiler', ds=States.OFF)
+class water_boiler(OobjO):
+  """Электрический кипятильник/водонагреватель (не отопительный котёл)."""
+  _device = Devices.WATER_BOILER
+  _allowed_rooms = frozenset({Rooms.KITCHEN})
+  _verbs = OobjO._verbs | {Verbs.BOILING}
+  _power: int = 2000
+  _volume: float = 1.0
+  _start_temp: int = 25
+
+  def __init__(self, room: Rooms, state: States = States.OFF,
+               room_key: str | None = None, power: int = 2000,
+               volume: float = 1.0) -> None:
+    super().__init__(room, state, room_key)
+    self._set('_power', power)
+    self._set('_volume', volume)
+
+  def _do_boiling(self, value: Value = None) -> str:
+    seconds = boil_time(self._power, self._volume, max(0, 100 - self._start_temp))
+    kwh = self._power / 1000 * (seconds / 3600)
+    self._consume(Resource.ELECTRIC, kwh)
+    self._consume(Resource.WATER, self._volume)
+    return f'Кипячение займёт {seconds:.0f} с'
+
+  def _extra(self) -> str:
+    return f'{self._power} Вт'
+
+@F.reg('boiler', ds=States.OFF)
+class boiler(OobjO):
+  """Отопительный котёл: электрический или газовый (Resource.ELECTRIC/GAS)."""
+  _device = Devices.BOILER
+  _allowed_rooms = frozenset({Rooms.KITCHEN, Rooms.HALLWAY})
+  _verbs = OobjO._verbs | {Verbs.SETTEMPERATURE}
+  _source: Resource = Resource.GAS
+  _power: float = 24000       # Вт
+  _target_temp: int = 80      # °C теплоносителя
+  _water_temp: float = 20.0   # текущая температура теплоносителя (снимок)
+  _room_temp: float = 20.0    # до чего остывает при выключении
+  _gas_flow: float = 2.4      # м³/ч для газа
+  _last_change: Any = None    # момент последнего переключения
+
+  def __init__(self, room: Rooms, state: States = States.OFF,
+               room_key: str | None = None, source: Resource = Resource.GAS,
+               power: float = 24000, gas_flow: float = 2.4,
+               target_temp: int = 80) -> None:
+    super().__init__(room, state, room_key)
+    if source not in (Resource.ELECTRIC, Resource.GAS):
+      raise ValueError('boiler source must be ELECTRIC or GAS')
+    self._set('_source', source)
+    self._set('_power', power)
+    self._set('_gas_flow', gas_flow)
+    self._set('_target_temp', target_temp)
+    self._set('_water_temp', 20.0)
+    self._set('_last_change', self._now())
+
+  @property
+  def source(self) -> Resource:
+    return self._source
+
+  @property
+  def water_temp(self) -> float:
+    """Текущая температура теплоносителя, °C."""
+    return self.current_water_temp()
+
+  @property
+  def target_temp(self) -> int:
+    return self._target_temp
+
+  def _now(self) -> datetime.datetime:
+    home = self._home
+    if home is not None and home._clock is not None:
+      return home._clock.get_current_time()
+    return datetime.datetime.now()
+
+  def current_water_temp(self) -> float:
+    """Ньютон: греется к _target_temp при ON, остывает к _room_temp при OFF."""
+    now = self._now()
+    if self._last_change is None:
+      return self._water_temp
+    elapsed = max(0.0, (now - self._last_change).total_seconds())
+    T0 = self._water_temp
+    if self._state is States.ON:
+      return self._target_temp + (T0 - self._target_temp) * exp(-elapsed / 300)
+    return self._room_temp + (T0 - self._room_temp) * exp(-elapsed / 600)
+
+  def _snapshot(self) -> None:
+    self._set('_water_temp', self.current_water_temp())
+    self._set('_last_change', self._now())
+
+  def _do_on(self, value: Value = None) -> bool:
+    self._snapshot()
+    super()._do_on(value)
+    self._set('_last_change', self._now())
+    kwh = self._power / 1000 * 1  # 1 виртуальный час работы
+    if self._source is Resource.ELECTRIC:
+      self._consume(Resource.ELECTRIC, kwh)
+    else:
+      self._consume(Resource.GAS, self._gas_flow * 1)
+    return True
+
+  def _do_off(self, value: Value = None) -> bool:
+    self._snapshot()
+    super()._do_off(value)
+    self._set('_last_change', self._now())
+    return True
+
+  def _do_settemperature(self, value: Value = None) -> bool:
+    if not isinstance(value, int):
+      raise TypeError('SETTEMPERATURE need int value')
+    self._snapshot()
+    self._set('_target_temp', value)
+    self._set('_last_change', self._now())
+    return True
+
+  def _extra(self) -> str:
+    kind = 'газ' if self._source is Resource.GAS else 'электро'
+    return f'{kind} | цель {self._target_temp}°C | темп {self.current_water_temp():.0f}°C'
+
+@F.reg('heater', ds=States.OFF)
+class heater(OobjO):
+  """Отопительный прибор: батарея/пол, водяной или электрический."""
+  _device = Devices.HEATER
+  _allowed_rooms = frozenset({Rooms.LIVING, Rooms.BEDROOM, Rooms.BATHROOM,
+                              Rooms.KITCHEN, Rooms.HALLWAY})
+  _verbs = OobjO._verbs | {Verbs.SETTEMPERATURE, Verbs.HEATING}
+  _mode: HeaterMode = HeaterMode.RADIATOR
+  _heat: Resource = Resource.ELECTRIC
+  _power: float = 1500
+  _target_temp: int = 25
+  _boiler: Any = None
+
+  def __init__(self, room: Rooms, state: States = States.OFF,
+               room_key: str | None = None, mode: HeaterMode = HeaterMode.RADIATOR,
+               heat: Resource = Resource.ELECTRIC, power: float = 1500,
+               target_temp: int = 25, boiler: Any = None) -> None:
+    super().__init__(room, state, room_key)
+    if heat not in (Resource.WATER, Resource.ELECTRIC):
+      raise ValueError('heater heat must be WATER or ELECTRIC')
+    self._set('_mode', mode)
+    self._set('_heat', heat)
+    self._set('_power', power)
+    self._set('_target_temp', target_temp)
+    self._set('_boiler', boiler)
+
+  @property
+  def mode(self) -> HeaterMode:
+    return self._mode
+
+  @property
+  def heat(self) -> Resource:
+    """Тип нагрева: WATER (водяной, связан с котлом) или ELECTRIC (автономный)."""
+    return self._heat
+
+  def _do_settemperature(self, value: Value = None) -> bool:
+    if not isinstance(value, int):
+      raise TypeError('SETTEMPERATURE need int value')
+    self._set('_target_temp', value)
+    return True
+
+  def _do_heating(self, value: Value = None) -> str:
+    target = value if isinstance(value, int) else self._target_temp
+    if self._heat is Resource.WATER:
+      src = self._boiler.current_water_temp() if self._boiler is not None else None
+      on = self._boiler._state is States.ON if self._boiler is not None else False
+      return (f'Отдаёт тепло от воды {src:.0f}°C'
+              + ('' if on else ', но котёл выключен') if src is not None else 'Нет связанного котла')
+    return f'Электронагрев до {target}°C, {self._power:g} Вт'
+
+  def _extra(self) -> str:
+    src = 'вода' if self._heat is Resource.WATER else 'электро'
+    kind = 'пол' if self._mode is HeaterMode.FLOOR else 'батарея'
+    return f'{kind} {src} | {self._target_temp}°C'
+
+@F.reg('stove', ds=States.OFF)
+class stove(OobjO):
+  """Плита: электрическая или газовая (Resource.ELECTRIC/GAS)."""
+  _device = Devices.STOVE
+  _allowed_rooms = frozenset({Rooms.KITCHEN})
+  _source: Resource = Resource.ELECTRIC
+  _power: float = 2000
+  _gas_flow: float = 0.3
+
+  def __init__(self, room: Rooms, state: States = States.OFF,
+               room_key: str | None = None, source: Resource = Resource.ELECTRIC,
+               power: float = 2000, gas_flow: float = 0.3) -> None:
+    super().__init__(room, state, room_key)
+    if source not in (Resource.ELECTRIC, Resource.GAS):
+      raise ValueError('stove source must be ELECTRIC or GAS')
+    self._set('_source', source)
+    self._set('_power', power)
+    self._set('_gas_flow', gas_flow)
+
+  def _do_on(self, value: Value = None) -> bool:
+    super()._do_on(value)
+    if self._source is Resource.ELECTRIC:
+      self._consume(Resource.ELECTRIC, self._power / 1000 * 1)  # 1 виртуальный час
+    else:
+      self._consume(Resource.GAS, self._gas_flow * 1)
+    return True
+
+  def _extra(self) -> str:
+    if self._source is Resource.ELECTRIC:
+      return f'электро | {self._power:g} Вт'
+    return f'газ | {self._gas_flow:g} м³/ч'
+
+class meter(Devs):
+  """Счётчик ресурса: накопительный и суточный счётчики."""
+  _device = Devices.ELECTRIC_METER
+  _resource = Resource.ELECTRIC
+  _allowed_rooms = frozenset({Rooms.HALLWAY, Rooms.KITCHEN})
+  _verbs = frozenset()
+  _state: States = States.NON
+  _total: float = 0.0
+  _daily: float = 0.0
+  _last_day: Any = None
+
+  def __init__(self, room: Rooms, state: States = States.NON,
+               room_key: str | None = None) -> None:
+    self._set('_room', room)
+    self._set('_room_key', room_key)
+    self._set('_state', state)
+    self._set('_total', 0.0)
+    self._set('_daily', 0.0)
+    self._set('_last_day', None)
+
+  @property
+  def resource(self) -> Resource:
+    return self._resource
+
+  @property
+  def total(self) -> float:
+    return self._total
+
+  @property
+  def daily(self) -> float:
+    return self._daily
+
+  def add(self, amount: float, day: Any) -> None:
+    """Добавить amount; в новый день суточный счётчик обнуляется."""
+    if self._last_day != day:
+      self._set('_daily', 0.0)
+      self._set('_last_day', day)
+    self._set('_daily', self._daily + amount)
+    self._set('_total', self._total + amount)
+
+  def _extra(self) -> str:
+    return f'день: {self._daily:.3f} | всего: {self._total:.3f}'
+
+@F.reg('electric_meter', ds=States.NON)
+class electric_meter(meter):
+  _device = Devices.ELECTRIC_METER
+  _resource = Resource.ELECTRIC
+
+@F.reg('gas_meter', ds=States.NON)
+class gas_meter(meter):
+  _device = Devices.GAS_METER
+  _resource = Resource.GAS
+
+@F.reg('water_meter', ds=States.NON)
+class water_meter(meter):
+  _device = Devices.WATER_METER
+  _resource = Resource.WATER
+
 @F.reg('temp_sensor', ds=States.NON)
 class temp_sensor(Devs):
+  """Датчик температуры: на улице по синусоиде, дома со случайным дрейфом."""
   _device: Devices = Devices.SENSOR_TEMP
+  _verbs = frozenset()
   _temp: int = pogoda(0, 2, 25)
-  _state: States = States.NON
-  def __init__(self, room:Rooms, *args):
-    object.__setattr__(self, '_room', room)
-  def get_temp(self, t:int = 0, month:Months = Months.SEPT):
+
+  def __init__(self, room: Rooms, state: States = States.NON,
+               room_key: str | None = None) -> None:
+    self._set('_room', room)
+    self._set('_room_key', room_key)
+    self._set('_state', state)
+    self._set('_temp', pogoda(0, 2, 25))
+
+  def get_temp(self, t: int = 0, month: Months = Months.SEPT) -> float | int:
+    """Вернуть температуру; month задаёт сезонный сдвиг для улицы."""
     if self._room is Rooms.STREET:
-      object.__setattr__(self, '_temp', pogoda(t, 2, round(- 50*sin(radians(30 * int(Months.JAN))), 2)))
+      self._set('_temp', pogoda(t, 2, round(- 50 * sin(radians(30 * int(month))), 2)))
     else:
-      object.__setattr__(self, '_temp', self._temp + (random.random()*2 - 1))
+      self._set('_temp', self._temp + (random.random() * 2 - 1))
       while not (20 < self._temp < 30):
         if self._temp <= 20:
-          self._temp += 1
+          self._set('_temp', self._temp + 1)
         elif self._temp >= 30:
-          self._temp -= 1
+          self._set('_temp', self._temp - 1)
     return self._temp
-  def __str__(self) -> str:
-    return f"{self._room.name:^10} | {self._device.name:^12} | {self._state.name:^10} | {self._temp:^10}"
+
+  def _extra(self) -> str:
+    return f'{self._temp:^10}'
 
 class VClock:
-  def __init__(self, start_date:datetime.datetime):
+  """Виртуальные часы: 1 реальная секунда = time_spd виртуальных секунд."""
+  def __init__(self, start_date: datetime.datetime,
+               speed: float | None = None) -> None:
     self._virt_start_time = start_date
-    self._real_start_time = time.time()
-    self.time_spd = 86400 // 240
+    # monotonic() не скачет, если система перевела часы
+    self._real_start_time = time.monotonic()
+    self.time_spd = speed if speed is not None else 86400 // 240
+
   def get_current_time(self) -> datetime.datetime:
-    real_elapsed = time.time() - self._real_start_time
+    """Текущее виртуальное время с учётом ускорения."""
+    real_elapsed = time.monotonic() - self._real_start_time
     virtual_elapsed_seconds = real_elapsed * self.time_spd
     return self._virt_start_time + datetime.timedelta(seconds=virtual_elapsed_seconds)
-  def set_time(self, new_data:datetime.datetime):
-    self.start_virtual_time = new_date
-    self.start_real_time = time.time()
-  def shift_time(self, timedelta_obj: datetime.timedelta):
-    """Сдвинуть время вперед или назад на определенный промежуток"""
-    self.start_virtual_time += timedelta_obj
+
+  def set_time(self, new_date: datetime.datetime) -> None:
+    """Установить виртуальное время и начать отсчёт реального заново."""
+    self._virt_start_time = new_date
+    self._real_start_time = time.monotonic()
+
+  def shift_time(self, delta: datetime.timedelta) -> None:
+    """Сдвинуть время вперёд или назад на заданный промежуток."""
+    self._virt_start_time += delta
+
   def __str__(self) -> str:
     return f"{self.get_current_time().strftime('%Y-%m-%d %H:%M:%S')}"
 
+def _check(label: str, condition: bool) -> None:
+  """Вывести результат проверки и уронить скрипт при провале."""
+  print(f'[{"OK" if condition else "FAIL"}] {label}')
+  assert condition, label
 
-''' переписать '''
 if __name__ == "__main__":
-  Appart = F()
-  Appart.reg_room('Kitchen', KITCHEN)
-  Appart.reg_room('Bedroom1', BEDROOM)
-  Appart.reg_room('Street', STREET)
-  print(Appart.get_rooms())
-  print(F.get_keys())
+  print('=== Проверки модели умного дома ===')
+  home = F()
+  home.reg_room('Kitchen', Rooms.KITCHEN)
+  home.reg_room('Bedroom1', Rooms.BEDROOM)
+  home.reg_room('Street', Rooms.STREET)
 
-  kit_wind = Appart.create('window','w1',  room='Kitchen', state=States.OPEN)
-  bed_led = Appart.create('led', 'l1', room='Bedroom1', state=States.OFF)
-  kit_ket = Appart.create('kettle', 'k1', room='Kitchen', state=States.NON)
-  Appart.control('Bedroom1', 'l1', Verbs.ON, 100)
-  print(f'\n{'ROOM':^10} | {'DEVISES':^12} | {'STATE':^10} | {'OTHERS':^10}')
-  print(str(kit_wind))
-  print(str(bed_led))
-  print(str(rgb_led('Kitchen')))
-  
-  out_temp = Appart.create('temp_sensor', 'ts1', room='Street', state=States.NON)
-  out_temp.get_temp(10)
-  print(str(out_temp))
-  
-  virt_clock = VClock(datetime.datetime(2028, 5, 8, 14, 0))
-  print(str(virt_clock))
-  
-  '''for i in range(5):
-    time.sleep(i+1)
-    print(f"{virt_clock.get_current_time().strftime('%Y-%m-%d %H:%M:%S')}")
-  '''
-  # Appart.pr()
+  _check('комнаты зарегистрированы',
+         home.get_rooms() == ['Kitchen', 'Bedroom1', 'Street'])
+  _check('реестр типов устройств не пуст', 'led' in F.get_keys())
+
+  win = home.create('window', 'w1', 'Kitchen', States.OPEN)
+  lamp = home.create('led', 'l1', 'Bedroom1', States.OFF)
+  rgb = home.create('rgb_led', 'rgb1', 'Kitchen')
+  coffee = home.create('coffee', 'c1', 'Kitchen')
+  street = home.create('temp_sensor', 'ts1', 'Street')
+
+  _check('состояние передано в конструктор', win.state is States.OPEN)
+  _check('room_key — имя комнаты, room — её тип',
+         win.room_key == 'Kitchen' and win.room is Rooms.KITCHEN)
+
+  home.control('Kitchen', 'w1', Verbs.OPEN, WindowOpened.TILT)
+  _check('окно приоткрыто', WindowOpened.TILT.name in str(win))
+  home.control('Bedroom1', 'l1', Verbs.SETBRIGHTNESS, 100)
+  _check('яркость лампы выставлена', '100' in str(lamp))
+
+  home.control('Kitchen', 'rgb1', Verbs.SETCOLOR, (255, 255, 255))
+  full = rgb.color
+  home.control('Kitchen', 'rgb1', Verbs.SETBRIGHTNESS, 128)
+  _check('яркость RGB затемняет цвет',
+         full == (255, 255, 255) and rgb.color == (32, 32, 32))
+
+  _check('кофе: начальные запасы', coffee.ingredients == (20, 1000))
+  home.control('Kitchen', 'c1', Verbs.MAKE_COFFEE, Caffes.LATTE)
+  _check('кофе: латте списал зерно и 150 мл', coffee.ingredients == (19, 850))
+  home.control('Kitchen', 'c1', Verbs.MAKE_COFFEE)
+  _check('кофе: напиток по умолчанию — латте', coffee.ingredients == (18, 700))
+  coffee.refill(beans=5, milk=300)
+  _check('кофе: пополнение запасов', coffee.ingredients == (23, 1000))
+
+  jan = street.get_temp(10, Months.JAN)
+  jul = street.get_temp(10, Months.JUL)
+  _check('месяц влияет на уличную температуру', jan != jul)
+
+  home.move_device('Bedroom1', 'l1', 'Kitchen')
+  _check('перенос обновил комнату у устройства',
+         lamp.room_key == 'Kitchen' and lamp.room is Rooms.KITCHEN)
+  removed = home.delete_device('Kitchen', 'l1')
+  _check('удаление вернуло устройство', removed is lamp)
+  try:
+    home.control('Kitchen', 'l1', Verbs.ON)
+  except ValueError:
+    gone = True
+  else:
+    gone = False
+  _check('удалённое устройство недоступно', gone)
+
+  try:
+    win.state = States.CLOSE
+  except AttributeError:
+    locked = True
+  else:
+    locked = False
+  _check('прямая запись state запрещена', locked)
+
+  clock = VClock(datetime.datetime(2028, 5, 8, 14, 0), speed=360)
+  clock.set_time(datetime.datetime(2028, 5, 8, 14, 0))
+  before = clock.get_current_time()
+  clock.shift_time(datetime.timedelta(hours=2))
+  shift = (clock.get_current_time() - before).total_seconds()
+  _check('сдвиг времени на ~2 часа', 7200 <= shift < 7205)
+
+  # --- Счётчики ресурсов (создаём до списаний) ---
+  home.reg_room('Hall', Rooms.HALLWAY)
+  home.create('electric_meter', 'em', 'Hall')
+  home.create('gas_meter', 'gm', 'Hall')
+  home.create('water_meter', 'wm', 'Hall')
+  _check('счётчики созданы', len(home.meters()) == 3)
+  em = home.meters(Resource.ELECTRIC)[0]
+  wm = home.meters(Resource.WATER)[0]
+
+  # --- Чайник: мощность, объём, dtemp, без sleep ---
+  ktl = home.create('kettle', 'kk', 'Kitchen')
+  home.control('Kitchen', 'kk', Verbs.SETPOWER, 1800)
+  _check('чайник: SETPOWER меняет мощность', ktl.power == 1800)
+  home.control('Kitchen', 'kk', Verbs.SETVOLUME, 1.5)
+  _check('чайник: SETVOLUME меняет объём', ktl.volume == 1.5)
+  _check('boil_time с dtemp', abs(boil_time(2200, 1.0, 50) - (4186 * 50 / 2200)) < 0.5)
+  home.control('Kitchen', 'kk', Verbs.BOILING)
+  _check('чайник вернул строку без блокировки', isinstance(home.control('Kitchen', 'kk', Verbs.BOILING), str))
+  _check('расход чайника пошёл в счётчики', em.total > 0 and wm.total > 0)
+
+  # --- Котлы, нагреватели, плита ---
+  boil = home.create('boiler', 'b1', 'Kitchen', source=Resource.GAS)
+  _check('котёл: источник газ', boil.source is Resource.GAS)
+  _check('котёл: температура в _extra', '°C' in str(boil))
+  water_heat = home.create('heater', 'h1', 'Bedroom1', heat=Resource.WATER,
+                           boiler='b1', mode=HeaterMode.FLOOR)
+  _check('водяной пол связан с котлом', water_heat.heat is Resource.WATER)
+  elec_heat = home.create('heater', 'h2', 'Bedroom1', heat=Resource.ELECTRIC,
+                          mode=HeaterMode.RADIATOR)
+  _check('электро-батарея без котла', elec_heat.heat is Resource.ELECTRIC)
+  stv = home.create('stove', 's1', 'Kitchen', source=Resource.GAS)
+  _check('плита газовая', stv._source is Resource.GAS)
+  try:
+    home.create('stove', 's2', 'Bedroom1')
+  except ValueError:
+    stove_room_ok = True
+  else:
+    stove_room_ok = False
+  _check('плиту не поставить не на кухне', stove_room_ok)
+
+  # --- RGBColor: 16 битовых цветов ---
+  _check('RGBColor.White == 0b1111', int(RGBColor.White) == 15)
+  _check('RGBColor.Grey == 0b0111', int(RGBColor.Grey) == 7)
+  _check('RGBColor.Light_Grey == 0b1000', int(RGBColor.Light_Grey) == 8)
+  _check('rgb_from_flag(White) == 255', rgb_from_flag(RGBColor.White) == (255, 255, 255))
+  _check('RGBColor bitwise |', RGBColor.Red | RGBColor.Blue == RGBColor.Magenta)
+  home.control('Kitchen', 'rgb1', Verbs.SETCOLOR, RGBColor.Red)
+  _check('SETCOLOR принимает RGBColor', rgb._base == (85, 0, 0))
+  home.control('Kitchen', 'rgb1', Verbs.SETCOLOR, (999, -5, 300))
+  _check('SETCOLOR зажимает в [0,255]', rgb._base == (255, 0, 255))
+
+  print('\nИтоговый реестр:')
+  home.pr()
+  print('\nВсе проверки пройдены.')
+
+
