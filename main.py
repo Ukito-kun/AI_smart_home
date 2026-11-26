@@ -27,18 +27,23 @@ appart.create('rgb_led', 'rgb1', 'Kitchen')
 appart.create('coffee', 'coffee1', 'Kitchen')
 appart.create('kettle', 'kettle1', 'Kitchen')  # чайник — на кухне, рядом с кофемашиной
 appart.create('temp_sensor', 'ts1', 'Street')
+# В разных комнатах имена могут совпадать — это разные устройства
+appart.create('coffee', 'coffee1', 'Living')
+appart.create('kettle', 'kettle1', 'Living')
 
 # Счётчики ресурсов + виртуальные часы для суточного учёта
 for key, name in (('electric_meter', 'em'), ('gas_meter', 'gm'), ('water_meter', 'wm')):
   appart.create(key, name, 'Hall')
 clock = VClock(datetime.datetime(2026, 1, 1, 0, 0), speed=360)
 appart.set_clock(clock)
+appart.create('boiler', 'boiler1', 'Hall')  # остывание видно в логах
 
 dbg = 0
 TTL: dict[str, float] = {          # время жизни закреплённых блоков, секунды
   'help': 30.0,
   'show': 30.0,
   'coffee': 5.0,
+  'ttl': 5.0,
   'default': 5.0,                  # остальные команды
 }
 HELP_TOPICS = ('help', 'ttl', 'addroom', 'delroom', 'create', 'move', 'delete',
@@ -52,7 +57,7 @@ ARITY: dict[str, tuple[int, int]] = {
   'addroom': (3, 3), 'delroom': (2, 2),
   'create': (4, 4), 'move': (4, 5), 'delete': (3, 3),
   'setpower': (4, 4), 'setvolume': (4, 4),
-  'coffee': (1, 2), 'meters': (1, 1), 'show': (1, 1),
+  'coffee': (2, 2), 'meters': (1, 1), 'show': (1, 1),
   'status': (1, 1), 'dbg': (1, 1), 'exit': (1, 1),
 }
 
@@ -64,7 +69,7 @@ def ttl_for(key: str) -> float:
 
 def ttl_lines() -> list[str]:
   """Список настраиваемых TTL для help ttl / ttl."""
-  return [f'{name} : {TTL[name]:g}s' for name in ('help', 'show', 'coffee')]
+  return [f'{name} : {TTL[name]:g}s' for name in ('help', 'show', 'coffee', 'ttl')]
 
 
 def _devices_line(room: str) -> str:
@@ -115,7 +120,7 @@ def _help_text(topic: str) -> str | None:
       return '\n'.join(['delete <комната> <имя> — удалить устройство',
                         'Комнаты и устройства:'] + [_devices_line(r) for r in appart.get_rooms()])
     case 'coffee':
-      lines = ['coffee [напиток] — сварить кофе; без аргумента — латте.',
+      lines = ['coffee <напиток> — сварить кофе; без напитка показывается эта справка.',
                'Расход на чашку:']
       lines += [f'  {name:<18} зерна: {beans}, молоко: {milk} мл'
                 for name, beans, milk in coffe.menu()]
@@ -143,7 +148,8 @@ def _help_text(topic: str) -> str | None:
 
 
 def emit_help(term: Terminal, topic: str | None) -> None:
-  """Закреплённая справка в рамке того же цвета."""
+  """Закреплённая справка в рамке того же цвета; заменяет прежнюю."""
+  term.clear_pinned()
   if topic is None:
     lines = ['Команды: ' + ', '.join(HELP_TOPICS), 'help <команда> — подробности']
     color = COLORS.BrightCyan
@@ -208,6 +214,7 @@ def background_task(term: Terminal) -> None:
   """Раз в 2 секунды показать все комнаты, от меньшей к большой."""
   while True:
     time.sleep(2)
+    appart.tick()          # учёт идёт даже при включённом dbg
     if dbg:
       continue
     try:
@@ -232,17 +239,15 @@ def handle(cmd_lower: str, term: Terminal) -> bool:
       case ['exit']:
         return False
       case ['help']:
-        term.clear_pinned()
         emit_help(term, None)
       case ['help', topic]:
-        term.clear_pinned()
         emit_help(term, topic)
       case ['show']:
         for line in appart.render():
           term.write(line, COLORS.White, ttl=ttl_for('show'), pin=True)
       case ['ttl']:
         for line in ttl_lines():
-          term.write(line, COLORS.BrightCyan)
+          term.write(line, COLORS.BrightCyan, ttl=ttl_for('ttl'), pin=True)
       case ['ttl', name, seconds]:
         if name not in TTL:
           raise ValueError(f'Нет TTL для "{name}"')
@@ -284,9 +289,12 @@ def handle(cmd_lower: str, term: Terminal) -> bool:
       case ['delete', room, name]:
         dev = appart.delete_device(room, name)
         term.write(f'Удалено: {dev}', COLORS.Green)
-      case ['coffee'] | ['coffee', _]:
-        cafe = Caffes[parts[1].upper()] if len(parts) == 2 else coffe.default_cafe()
-        if appart.control('Kitchen', 'coffee1', Verbs.MAKE_COFFEE, cafe):
+      case ['coffee', cafe_name]:
+        cafe = Caffes[cafe_name.upper()]
+        machine = _coffee_machine()
+        if machine is None:
+          raise ValueError('Нет кофемашины')
+        if appart.control(machine.room_key, machine.name, Verbs.MAKE_COFFEE, cafe):
           beans, milk = _coffee_cost(cafe)
           machine = _coffee_machine()
           left = f' | остатки: зерна: {machine.ingredients[0]}, молоко: {machine.ingredients[1]} мл' if machine else ''

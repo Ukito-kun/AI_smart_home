@@ -336,6 +336,7 @@ class F:
     c = self._db.get(key)(self._app.get(room).get('kind', None), state, room_key=room, **options)
     c._set('_home', self)                      # устройство знает свой дом
     c._set('_name', name)                      # собственное имя для вывода
+    c._set('_last_accounting', self._current_time())  # точка отсчёта для учёта
     self._app[room]['lst'][name] = c
     return c
 
@@ -382,6 +383,18 @@ class F:
   def set_clock(self, clock: Any) -> None:
     """Привязать VClock для учёта виртуальных суток счётчиков."""
     self._clock = clock
+
+  def _current_time(self) -> datetime.datetime:
+    """Виртуальное время (или реальное, если часы не привязаны)."""
+    if self._clock is not None:
+      return self._clock.get_current_time()
+    return datetime.datetime.now()
+
+  def tick(self) -> None:
+    """Точный учёт ресурсов по прошедшему времени (вызывает фоновый поток)."""
+    for room_data in self._app.values():
+      for dev in room_data['lst'].values():
+        dev.account()
 
   def _current_day(self) -> 'datetime.date':
     """Текущая дата (виртуальная, если привязаны часы)."""
@@ -436,6 +449,11 @@ class Devs(ABC):
   _state: States      # Текущее состояние
   _verbs: frozenset[Verbs] = frozenset()  # Команды, которые понимает устройство
   _allowed_rooms: frozenset[Rooms] | None = None  # Где устройство можно разместить
+  _last_accounting: Any = None  # последний момент учёта ресурса
+
+  def account(self) -> None:
+    """Точный учёт за прошедшее время; переопределяется расходующими устройствами."""
+    return None
 
   def __setattr__(self, name: str, value: Any) -> None:
     """Запретить обычное присваивание: state и прочие поля только для чтения."""
@@ -454,6 +472,17 @@ class Devs(ABC):
     """Списать ресурс через дом (счётчики), если дом известен."""
     if amount > 0 and self._home is not None:
       self._home.consume(resource, amount)
+
+  def _account_elapsed(self) -> float:
+    """Секунды с последнего учёта (и обновляет точку отсчёта)."""
+    now = self._home._current_time() if self._home is not None else datetime.datetime.now()
+    last = self._last_accounting
+    if last is None:
+      self._set('_last_accounting', now)
+      return 0.0
+    elapsed = max(0.0, (now - last).total_seconds())
+    self._set('_last_accounting', now)
+    return elapsed
 
   def perform(self, verb: Verbs, value: Value = None) -> Any:
     """Единая точка выполнения команды: проверка + вызов _do_<команда>()."""
@@ -607,10 +636,9 @@ class window(Devs):
 class coffe(Devs):
   """Кофемашина: варит напитки, расходуя зерна и молоко."""
   _device = Devices.KOFFEE
-  _allowed_rooms = frozenset({Rooms.KITCHEN})  # кофемашина — только на кухне
+  _allowed_rooms = frozenset({Rooms.KITCHEN, Rooms.LIVING})  # кухня или гостиная
   _verbs = frozenset({Verbs.MAKE_COFFEE})
   _state: States = States.NON
-  _DEFAULT_CAFE: Caffes = Caffes.LATTE  # Латте — напиток по умолчанию
   _MILK: dict[Caffes, int] = {           # Расход молока на чашку, мл
     Caffes.ESSPRESSO: 0, Caffes.DOUBLE_ESSPRESSO: 0,
     Caffes.AMERICANO: 0, Caffes.RISTRETTO: 0, Caffes.DECAF: 0,
@@ -627,19 +655,16 @@ class coffe(Devs):
     self._set('_milk', 1000)  # мл молока
 
   @classmethod
-  def default_cafe(cls) -> Caffes:
-    """Напиток по умолчанию, если команда пришла без аргумента."""
-    return cls._DEFAULT_CAFE
-
-  @classmethod
   def menu(cls) -> list[tuple[str, int, int]]:
     """Меню: (напиток, порции зёрен, мл молока) — расходы не разойдутся с кодом."""
     return [(cafe.name, 2 if cafe is Caffes.DOUBLE_ESSPRESSO else 1, milk)
             for cafe, milk in cls._MILK.items()]
 
   def _do_make_coffee(self, value: Value = None) -> bool:
-    """Сварить напиток; None (или неверный тип) означает латте."""
-    cafe = value if isinstance(value, Caffes) else self._DEFAULT_CAFE
+    """Сварить напиток; нужен явный Caffes, дефолта нет."""
+    if not isinstance(value, Caffes):
+      raise TypeError('MAKE_COFFEE need Caffes value')
+    cafe = value
     beans = 2 if cafe is Caffes.DOUBLE_ESSPRESSO else 1
     milk = self._MILK[cafe]
     if self._beans < beans:
@@ -667,7 +692,7 @@ class coffe(Devs):
 class kettle(Devs):
   """Чайник: нагрев до температуры и кипячение (без блокирующего sleep)."""
   _device = Devices.KETTLE
-  _allowed_rooms = frozenset({Rooms.KITCHEN})  # чайник — только на кухне
+  _allowed_rooms = frozenset({Rooms.KITCHEN, Rooms.LIVING})  # кухня или гостиная
   _verbs = frozenset({Verbs.HEATING, Verbs.BOILING, Verbs.SETPOWER, Verbs.SETVOLUME})
   _state: States = States.NON
   _power: int = 2200          # Вт
@@ -813,8 +838,15 @@ class rgb_led(led):
     elif (isinstance(value, (tuple, list)) and len(value) == 3
           and all(isinstance(c, int) for c in value)):
       rgb = tuple(value)
+    elif isinstance(value, int) and not isinstance(value, bool):
+      if 0 <= value <= 0xFFF:                       # короткий 0xRGB, нибл ×17
+        rgb = tuple(((value >> shift) & 0xF) * 17 for shift in (8, 4, 0))
+      elif 0 <= value <= 0xFFFFFF:                  # полный 0xRRGGBB
+        rgb = tuple((value >> shift) & 0xFF for shift in (16, 8, 0))
+      else:
+        raise ValueError('SETCOLOR hex out of range')
     else:
-      raise TypeError('SETCOLOR need (int,int,int) or RGBColor')
+      raise TypeError('SETCOLOR need (int,int,int), RGBColor or hex int')
     rgb = tuple(max(0, min(255, c)) for c in rgb)   # зажимаем каналы в [0; 255]
     self._set('_base', rgb)
     return True
@@ -901,6 +933,12 @@ class socket(OobjO):
     """Текущая подключённая мощность, Вт."""
     return self._current * self._voltage
 
+  def account(self) -> None:
+    """Списать электричество за прошедшее время по текущей нагрузке."""
+    seconds = self._account_elapsed()
+    if self._state is States.ON:
+      self._consume(Resource.ELECTRIC, self.load / 1000 * (seconds / 3600))
+
   def _do_setload(self, value: Value = None) -> bool:
     """Подключить нагрузку power (Вт): ток = P/U, проверка превышения максимума."""
     if not isinstance(value, (int, float)) or value < 0:
@@ -908,10 +946,16 @@ class socket(OobjO):
     current = value / self._voltage
     if current > self._max_current:
       raise ValueError(f'Превышение максимального тока {self._max_current} А')
+    self.account()                             # закрываем предыдущий период по старому току
     self._set('_current', current)
     return True
 
+  def _do_on(self, value: Value = None) -> bool:
+    self.account()
+    return super()._do_on(value)
+
   def _do_off(self, value: Value = None) -> bool:
+    self.account()                             # досчитываем период до выключения
     super()._do_off(value)
     self._set('_current', 0.0)
     return True
@@ -1009,18 +1053,26 @@ class boiler(OobjO):
     self._set('_water_temp', self.current_water_temp())
     self._set('_last_change', self._now())
 
+  def account(self) -> None:
+    """Точный расход газа/электричества за время работы котла."""
+    seconds = self._account_elapsed()
+    if self._state is not States.ON:
+      return
+    hours = seconds / 3600
+    if self._source is Resource.ELECTRIC:
+      self._consume(Resource.ELECTRIC, self._power / 1000 * hours)
+    else:
+      self._consume(Resource.GAS, self._gas_flow * hours)
+
   def _do_on(self, value: Value = None) -> bool:
+    self.account()                             # досчитываем период до включения
     self._snapshot()
     super()._do_on(value)
     self._set('_last_change', self._now())
-    kwh = self._power / 1000 * 1  # 1 виртуальный час работы
-    if self._source is Resource.ELECTRIC:
-      self._consume(Resource.ELECTRIC, kwh)
-    else:
-      self._consume(Resource.GAS, self._gas_flow * 1)
     return True
 
   def _do_off(self, value: Value = None) -> bool:
+    self.account()                             # досчитываем период до выключения
     self._snapshot()
     super()._do_off(value)
     self._set('_last_change', self._now())
@@ -1036,7 +1088,9 @@ class boiler(OobjO):
 
   def _extra(self) -> str:
     kind = 'газ' if self._source is Resource.GAS else 'электро'
-    return f'{kind} | цель {self._target_temp}°C | темп {self.current_water_temp():.0f}°C'
+    arrow = '↑' if self._state is States.ON else '↓'
+    return (f'{kind} | цель {self._target_temp}°C | '
+            f'темп {self.current_water_temp():.0f}°C {arrow}')
 
 @F.reg('heater', ds=States.OFF)
 class heater(OobjO):
@@ -1112,13 +1166,24 @@ class stove(OobjO):
     self._set('_power', power)
     self._set('_gas_flow', gas_flow)
 
-  def _do_on(self, value: Value = None) -> bool:
-    super()._do_on(value)
+  def account(self) -> None:
+    """Точный расход плиты за время работы."""
+    seconds = self._account_elapsed()
+    if self._state is not States.ON:
+      return
+    hours = seconds / 3600
     if self._source is Resource.ELECTRIC:
-      self._consume(Resource.ELECTRIC, self._power / 1000 * 1)  # 1 виртуальный час
+      self._consume(Resource.ELECTRIC, self._power / 1000 * hours)
     else:
-      self._consume(Resource.GAS, self._gas_flow * 1)
-    return True
+      self._consume(Resource.GAS, self._gas_flow * hours)
+
+  def _do_on(self, value: Value = None) -> bool:
+    self.account()
+    return super()._do_on(value)
+
+  def _do_off(self, value: Value = None) -> bool:
+    self.account()
+    return super()._do_off(value)
 
   def _extra(self) -> str:
     if self._source is Resource.ELECTRIC:
@@ -1280,10 +1345,15 @@ if __name__ == "__main__":
   _check('кофе: начальные запасы', coffee.ingredients == (20, 1000))
   home.control('Kitchen', 'c1', Verbs.MAKE_COFFEE, Caffes.LATTE)
   _check('кофе: латте списал зерно и 150 мл', coffee.ingredients == (19, 850))
-  home.control('Kitchen', 'c1', Verbs.MAKE_COFFEE)
-  _check('кофе: напиток по умолчанию — латте', coffee.ingredients == (18, 700))
+  try:
+    home.control('Kitchen', 'c1', Verbs.MAKE_COFFEE)   # без напитка
+  except TypeError:
+    no_default = True
+  else:
+    no_default = False
+  _check('кофе: без напитка не варится', no_default)
   coffee.refill(beans=5, milk=300)
-  _check('кофе: пополнение запасов', coffee.ingredients == (23, 1000))
+  _check('кофе: пополнение запасов', coffee.ingredients == (24, 1150))
 
   jan = street.get_temp(10, Months.JAN)
   jul = street.get_temp(10, Months.JUL)
@@ -1367,6 +1437,19 @@ if __name__ == "__main__":
   _check('SETCOLOR принимает RGBColor', rgb._base == (85, 0, 0))
   home.control('Kitchen', 'rgb1', Verbs.SETCOLOR, (999, -5, 300))
   _check('SETCOLOR зажимает в [0,255]', rgb._base == (255, 0, 255))
+  home.control('Kitchen', 'rgb1', Verbs.SETCOLOR, 0xf00)
+  _check('0xRGB короткий', rgb._base == (255, 0, 0))
+  home.control('Kitchen', 'rgb1', Verbs.SETCOLOR, 0x00ff00)
+  _check('0xRRGGBB полный', rgb._base == (0, 255, 0))
+
+  # --- Точный учёт по времени ---
+  gas_before = home.meters(Resource.GAS)[0].total
+  boil._set('_last_accounting', datetime.datetime.now() - datetime.timedelta(hours=1))
+  boil._set('_state', States.ON)
+  home.tick()
+  _check('tic даёт расход газа', home.meters(Resource.GAS)[0].total > gas_before)
+  boil._set('_state', States.OFF)
+  _check('стрелка остывания котла', '↓' in str(boil))
 
   print('\nИтоговый реестр:')
   home.pr()
