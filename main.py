@@ -89,8 +89,17 @@ def color_lines() -> list[str]:
 
 
 def ansi_lines() -> list[str]:
-  """16 ANSI-цветов: 0, 1, … 15 по порядку."""
-  return [f'{int(c):2d} {c.name}' for c in sorted(COLORS, key=int)]
+  """16 ANSI-цветов матрицей 4×4: строки — обычные/яркие, столбцы — цвета."""
+  names = [c.name for c in sorted(COLORS, key=int)]
+  cell = max(len(n) for n in names) + 4      # место под индекс и имя
+  lines = []
+  for row in range(4):
+    cells = []
+    for col in range(4):
+      i = row * 4 + col                       # 0..3 | 4..7 | 8..11 | 12..15
+      cells.append(f'{i:2d} {names[i]:<{cell - 4}}')
+    lines.append(' '.join(cells))
+  return lines
 
 
 def _devices_line(room: str) -> str:
