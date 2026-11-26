@@ -79,6 +79,22 @@ def light(t: int, r: int = 0, shift: int = 0) -> float | int:
   l_val = a * sin(t / b) + shift
   return l_val if not r else round(l_val, r)
 
+def _year_text(year: int) -> str:
+  """Год yy0y показываем целиком, иначе две последние цифры."""
+  text = f'{year:04d}'
+  return text if '0' in text[-2:] else text[-2:]
+
+
+def fmt_vdate(date: 'datetime.date') -> str:
+  """Короткая дата: [ 5.6.2003] — без ведущих нулей, год по _year_text."""
+  return f'[{date.day:2d}.{date.month}.{_year_text(date.year)}]'
+
+
+def fmt_vtime(value: datetime.datetime) -> str:
+  """Время виртуальных часов: [ 5.6.2003 5:08]."""
+  return f'[{value.day:2d}.{value.month}.{_year_text(value.year)} {value.hour}:{value.minute:02d}]'
+
+
 def boil_time(power: float, volume: float = 1.0, dtemp: float = 75) -> float:
   """Секунды нагрева воды при мощности power (Вт), объём volume (л).
 
@@ -557,7 +573,7 @@ class Devs(ABC):
     cols = [f'{"NAME":^{width}}']
     if room: cols.append(f'{"ROOM":^10}')
     if device: cols.append(f'{"DEVICE":^12}')
-    cols += [f'{"STATE":^10}', f'{"OTHERS":<24}']
+    cols += [f'{"STATE":^10}', f'{"OTHERS":<32}']
     return '  ' + ' | '.join(cols)
 
   def _extra(self) -> str:
@@ -572,7 +588,7 @@ class Devs(ABC):
       cols[-1] = f'{cols[-1]:^10}'
     if device:
       cols.append(f'{self._device.name:^12}')
-    cols += [f'{self._state.name:^10}', f'{self._extra():<24}']
+    cols += [f'{self._state.name:^10}', f'{self._extra():<32}']
     return ' | '.join(cols)
 
   def __str__(self) -> str:
@@ -1248,8 +1264,8 @@ class meter(Devs):
   _verbs = frozenset()
   _state: States = States.NON
   _total: float = 0.0
-  _daily: float = 0.0
-  _last_day: Any = None
+  _days: dict[Any, float] = {}   # последние 3 дня: дата → расход
+  _day_count: int = 3
 
   def __init__(self, room: Rooms, state: States = States.NON,
                room_key: str | None = None) -> None:
@@ -1257,8 +1273,7 @@ class meter(Devs):
     self._set('_room_key', room_key)
     self._set('_state', state)
     self._set('_total', 0.0)
-    self._set('_daily', 0.0)
-    self._set('_last_day', None)
+    self._set('_days', {})
 
   @property
   def resource(self) -> Resource:
@@ -1270,18 +1285,28 @@ class meter(Devs):
 
   @property
   def daily(self) -> float:
-    return self._daily
+    """Расход за последний из хранимых дней."""
+    return self._days[max(self._days)] if self._days else 0.0
+
+  @property
+  def days(self) -> tuple[tuple[Any, float], ...]:
+    """Последние дни по возрастанию даты."""
+    return tuple(sorted(self._days.items()))
 
   def add(self, amount: float, day: Any) -> None:
-    """Добавить amount; в новый день суточный счётчик обнуляется."""
-    if self._last_day != day:
-      self._set('_daily', 0.0)
-      self._set('_last_day', day)
-    self._set('_daily', self._daily + amount)
+    """Добавить расход за день; храним только последние _day_count дней."""
+    days = dict(self._days)
+    if day not in days:
+      if len(days) >= self._day_count:
+        del days[min(days)]
+      days[day] = 0.0
+    days[day] += amount
+    self._set('_days', days)
     self._set('_total', self._total + amount)
 
   def _extra(self) -> str:
-    return f'день: {self._daily:.3f} | всего: {self._total:.3f}'
+    tail = ' '.join(f'{fmt_vdate(d)}:{v:.3f}' for d, v in self.days)
+    return f'день: {self.daily:.3f} | всего: {self._total:.3f} | {tail}'
 
 @F.reg('electric_meter', ds=States.NON)
 class electric_meter(meter):
@@ -1353,7 +1378,7 @@ class VClock:
     self._virt_start_time += delta
 
   def __str__(self) -> str:
-    return f"{self.get_current_time().strftime('%Y-%m-%d %H:%M:%S')}"
+    return fmt_vtime(self.get_current_time())
 
 def _check(label: str, condition: bool) -> None:
   """Вывести результат проверки и уронить скрипт при провале."""
@@ -1500,6 +1525,14 @@ if __name__ == "__main__":
   _check('tic даёт расход газа', home.meters(Resource.GAS)[0].total > gas_before)
   boil._set('_state', States.OFF)
   _check('стрелка остывания котла', '↓' in str(boil))
+  _check('виртуальное время short',
+         fmt_vtime(datetime.datetime(2003, 6, 5, 5, 8)) == '[ 5.6.2003 5:08]')
+  em = home.meters(Resource.ELECTRIC)[0]
+  em.add(1.0, datetime.date(2028, 5, 8))
+  em.add(2.0, datetime.date(2028, 5, 9))
+  em.add(3.0, datetime.date(2028, 5, 10))
+  em.add(4.0, datetime.date(2028, 5, 11))
+  _check('счётчик хранит 3 дня', len(em.days) == 3 and em.daily == 4.0)
 
   print('\nИтоговый реестр:')
   home.pr()

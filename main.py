@@ -88,6 +88,11 @@ def color_lines() -> list[str]:
   return [f'{name} : {COLOR[name].name}' for name in names]
 
 
+def ansi_lines() -> list[str]:
+  """16 ANSI-цветов: 0, 1, … 15 по порядку."""
+  return [f'{int(c):2d} {c.name}' for c in sorted(COLORS, key=int)]
+
+
 def _devices_line(room: str) -> str:
   """Строка справки: комната и имена её устройств."""
   names = appart.get_device_names(room)
@@ -119,14 +124,15 @@ def _parse_led_color(text: str) -> Value:
       return member
   if value.lower().startswith('0x'):
     return int(value, 16)
-  if value.lower().startswith('0b'):
+  elif value.lower().startswith('0b'):
     return RGBColor(int(value, 2))
-  if ',' in value:
+  elif ',' in value:
     parts = [int(p.strip()) for p in value.split(',')]
     if len(parts) != 3:
       raise ValueError('Нужно три числа: r,g,b')
     return tuple(parts)
-  raise ValueError(f'Не понял цвет: {text}')
+  else:
+    raise ValueError(f'Не понял цвет: {text}')
 
 
 def _help_text(topic: str) -> str | None:
@@ -138,7 +144,7 @@ def _help_text(topic: str) -> str | None:
       return 'ttl — показать время жизни; ttl <имя> <секунды> — изменить\n' + '\n'.join(ttl_lines())
     case 'color':
       return ('color — показать цвета вывода; color <группа> <COLORS> — изменить\n'
-              + '\n'.join(color_lines()))
+              '\n'.join(color_lines()) + '\nANSI:\n' + '\n'.join(ansi_lines()))
     case 'rgb':
       return ('rgb <комната> <имя> <цвет> — задать цвет светодиода.\n'
               'Цвет: имя RGBColor, 0xRGB, 0xRRGGBB, 0b0110 или r,g,b')
@@ -305,7 +311,7 @@ def handle(cmd_lower: str, term: Terminal) -> bool:
         for line in ttl_lines():
           term.write(line, color_for('ttl'), ttl=ttl_for('ttl'), pin=True)
       case ['color']:
-        for line in color_lines():
+        for line in color_lines() + ['ANSI:'] + ansi_lines():
           term.write(line, color_for('color'), ttl=ttl_for('color'), pin=True)
       case ['color', name, color_name]:
         if name not in COLOR:
@@ -342,8 +348,11 @@ def handle(cmd_lower: str, term: Terminal) -> bool:
         _, dev = appart._resolve_device(room, name)
         term.write(f'Цвет {name}: {dev._extra()}', COLORS.Green)
       case ['meters']:
-        for m in appart.meters():
-          term.write(str(m), COLORS.White)
+        meters = appart.meters()
+        width = max((len(m.name or '') for m in meters), default=4) + 3
+        for m in meters:
+          term.write(f'{m.name or "":<{width}} | {m}',
+                     color_for('meters'), ttl=ttl_for('meters'), pin=True)
       case ['dbg']:
         dbg = not dbg
         term.write(f'Debug: {int(dbg)}', COLORS.BrightCyan)

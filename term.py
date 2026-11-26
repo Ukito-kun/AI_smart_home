@@ -173,10 +173,13 @@ class Terminal:
   def frame(self, lines: list[str], color: COLORS = COLORS.White,
             ttl: float | None = None, pin: bool = False) -> None:
     """Нарисовать рамку со всех 4 сторон вокруг строк (ввод + вывод)."""
-    width = min(max((len(s) for s in lines), default=0) + 4, line_width())
-    lines = [s[:width - 4] for s in lines]
+    inner = max(1, line_width() - 4)
+    parts: list[str] = []
+    for s in lines:
+      parts.extend(wrap_words(s, inner))   # переносим по словам ДО сборки рамки
+    width = min(max((len(s) for s in parts), default=0) + 4, line_width())
     border = '=' * width
-    boxed = [border] + [f'| {s:<{width - 4}} |' for s in lines] + [border]
+    boxed = [border] + [f'| {s:<{width - 4}} |' for s in parts] + [border]
     for line in boxed:
       self.write(line, color, ttl, pin)
 
