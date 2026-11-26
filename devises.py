@@ -7,6 +7,7 @@
   * VClock — ускоренные часы для симуляции.
 """
 if True:                                      # для сворачивания. 6 строк выглядят немного громоздко
+  import inspect                                            # Подписи конструкторов для device_help()
   import time, random, datetime                             # Для теста и тп
   from abc import ABC                                       # Базовый класс-маркер для Devs / OobjO
   from enum import Enum, auto, IntEnum, IntFlag, unique     # Перечисления (состояния, типы, комнаты)
@@ -119,6 +120,12 @@ def rgb_from_flag(color: RGBColor) -> tuple[int, int, int]:
   def chan(bit: RGBColor) -> int:
     return ((a << 1) | int(bool(color & bit))) * 85
   return (chan(RGBColor.R), chan(RGBColor.G), chan(RGBColor.B))
+
+def rgb_color_name(rgb: tuple[int, int, int]) -> str | None:
+  """Найти имя цвета по RGB; у алиасов берём самое длинное имя."""
+  matches = [name for name, member in RGBColor.__members__.items()
+             if rgb_from_flag(member) == tuple(rgb)]
+  return max(matches, key=len) if matches else None
 
 class Caffes(Enum):
   ESSPRESSO = auto();     DOUBLE_ESSPRESSO = auto();      AMERICANO = auto()
@@ -282,18 +289,20 @@ class F:
     room = self._resolve_room(room)
     return tuple(self._app[room]['lst'].values())
 
-  def render(self) -> list[str]:
-    """Вернуть псевдотаблицу комнат и устройств списком строк (для терминала)."""
+  def render(self, detail: bool = True) -> list[str]:
+    """Псевдотаблица. detail=False убирает колонки ROOM и DEVICE (status)."""
     names = [n for data in self._app.values() for n, d in data['lst'].items()
              if not isinstance(d, meter)]  # счётчики скрыты
     width = max((len(n) for n in names), default=4) + 2
-    lines = [Devs.header(width)]
+    lines = [Devs.header(width, room=detail, device=detail)]
     for room, data in self._app.items():
       devices = [(n, d) for n, d in data['lst'].items()
                  if not isinstance(d, meter)]  # счётчики не показываем
-      lines.append(room)
+      if detail:
+        lines.append(room)
       for name, dev in devices:
-        lines.append(f'  {name + ":":^{width}} | {dev}')
+        row = dev.line(room=detail, device=detail)
+        lines.append(f'  {name + ":":^{width}} | {row}')
     return lines
 
   def pr(self) -> None:
@@ -522,18 +531,53 @@ class Devs(ABC):
     return self._verbs
 
   @classmethod
-  def header(cls, width: int = 8) -> str:
-    """Заголовок псевдотаблицы с теми же ширинами колонок, что и __str__."""
-    return f'  {"NAME":^{width}} | {"ROOM":^10} | {"DEVICE":^12} | {"STATE":^10} | {"OTHERS":<24}'
+  def device_help(cls) -> str:
+    """Подробная справка по типу устройства из его атрибутов."""
+    verbs = ', '.join(sorted(v.name for v in cls._verbs)) or '—'
+    rooms = (', '.join(r.name for r in cls._allowed_rooms)
+             if cls._allowed_rooms else 'все, кроме STREET')
+    skip = {'self', 'room', 'state', 'room_key'}
+    params = []
+    for name, param in inspect.signature(cls.__init__).parameters.items():
+      if name in skip:
+        continue
+      if param.default is inspect.Parameter.empty:
+        params.append(name)
+      else:
+        params.append(f'{name}={param.default!r}')
+    doc = (cls.__doc__ or '').strip()
+    return (f'{cls.__name__} — {doc}\n'
+            f'Действия: {verbs}\n'
+            f'Параметры: {", ".join(params) or "—"}\n'
+            f'Комнаты: {rooms}')
+
+  @classmethod
+  def header(cls, width: int = 8, room: bool = True, device: bool = True) -> str:
+    """Заголовок псевдотаблицы; room/device=False убирает эти колонки."""
+    cols = [f'{"NAME":^{width}}']
+    if room: cols.append(f'{"ROOM":^10}')
+    if device: cols.append(f'{"DEVICE":^12}')
+    cols += [f'{"STATE":^10}', f'{"OTHERS":<24}']
+    return '  ' + ' | '.join(cols)
 
   def _extra(self) -> str:
     """Дополнительная колонка таблицы; по умолчанию пустая."""
     return ''
 
+  def line(self, room: bool = True, device: bool = True) -> str:
+    """Строка таблицы; room/device=False убирает эти колонки."""
+    cols = []
+    if room:
+      cols.append(self._room_key or getattr(self._room, 'name', str(self._room)))
+      cols[-1] = f'{cols[-1]:^10}'
+    if device:
+      cols.append(f'{self._device.name:^12}')
+    cols += [f'{self._state.name:^10}', f'{self._extra():<24}']
+    return ' | '.join(cols)
+
   def __str__(self) -> str:
     """Красивое строковое представление объекта для удобного вывода в лог."""
-    room_name = self._room_key or getattr(self._room, 'name', str(self._room))
-    return f'{room_name:^10} | {self._device.name:^12} | {self._state.name:^10} | {self._extra():<24}'
+    return self.line()
 
 @F.reg('door', ds=States.CLOSE)
 class door(Devs):
@@ -862,9 +906,15 @@ class rgb_led(led):
     self._set('_base', (r, g, b))
     return True
 
+  def color_name(self) -> str | None:
+    """Имя цвета по базовому _base (без учёта диммирования)."""
+    return rgb_color_name(tuple(self._base))
+
   def _extra(self) -> str:
-    r, g, b = self.color
-    return f'rgb: {r}, {g}, {b} @ {self._brightness}'
+    r, g, b = self._base
+    name = self.color_name()
+    label = f'{name} ({r}, {g}, {b})' if name else f'rgb: {r}, {g}, {b}'
+    return f'{label} @{self._brightness}'
 
 @F.reg('fan', ds=States.OFF)
 class fan(OobjO):

@@ -40,23 +40,27 @@ appart.create('boiler', 'boiler1', 'Hall')  # остывание видно в �
 
 dbg = 0
 TTL: dict[str, float] = {          # время жизни закреплённых блоков, секунды
-  'help': 30.0,
-  'show': 30.0,
-  'coffee': 5.0,
-  'ttl': 5.0,
-  'default': 5.0,                  # остальные команды
+  'help': 30.0, 'show': 30.0, 'status': 30.0,
+  'coffee': 5.0, 'ttl': 5.0, 'color': 5.0, 'meters': 5.0,
+  'info': 5.0, 'error': 5.0, 'default': 5.0,
 }
-HELP_TOPICS = ('help', 'ttl', 'addroom', 'delroom', 'create', 'move', 'delete',
-               'coffee', 'setpower', 'setvolume', 'meters', 'show',
-               'status', 'dbg', 'exit')
+COLOR: dict[str, COLORS] = {       # цвет вывода по группам команд
+  'help': COLORS.BrightCyan, 'show': COLORS.White, 'status': COLORS.White,
+  'coffee': COLORS.Green, 'ttl': COLORS.BrightCyan, 'color': COLORS.BrightCyan,
+  'meters': COLORS.White, 'info': COLORS.Green, 'error': COLORS.Red,
+  'default': COLORS.White,
+}
+HELP_TOPICS = ('help', 'ttl', 'color', 'addroom', 'delroom', 'create', 'move',
+               'delete', 'coffee', 'rgb', 'setpower', 'setvolume', 'meters',
+               'show', 'status', 'dbg', 'exit')
 
 # Допустимое число слов в команде: (минимум, максимум).
 # Не попали в диапазон — вместо ошибки показываем help этой команды.
 ARITY: dict[str, tuple[int, int]] = {
-  'help': (1, 2), 'ttl': (1, 3),
+  'help': (1, 2), 'ttl': (1, 3), 'color': (1, 3),
   'addroom': (3, 3), 'delroom': (2, 2),
   'create': (4, 4), 'move': (4, 5), 'delete': (3, 3),
-  'setpower': (4, 4), 'setvolume': (4, 4),
+  'setpower': (4, 4), 'setvolume': (4, 4), 'rgb': (4, 4),
   'coffee': (2, 2), 'meters': (1, 1), 'show': (1, 1),
   'status': (1, 1), 'dbg': (1, 1), 'exit': (1, 1),
 }
@@ -67,9 +71,21 @@ def ttl_for(key: str) -> float:
   return TTL.get(key, TTL['default'])
 
 
+def color_for(key: str) -> COLORS:
+  """Текущий ANSI-цвет для группы команд."""
+  return COLOR.get(key, COLOR['default'])
+
+
 def ttl_lines() -> list[str]:
   """Список настраиваемых TTL для help ttl / ttl."""
-  return [f'{name} : {TTL[name]:g}s' for name in ('help', 'show', 'coffee', 'ttl')]
+  names = ('help', 'show', 'status', 'coffee', 'ttl', 'color', 'meters', 'info', 'error')
+  return [f'{name} : {TTL[name]:g}s' for name in names]
+
+
+def color_lines() -> list[str]:
+  """Список настраиваемых цветов для help color / color."""
+  names = ('help', 'show', 'status', 'coffee', 'ttl', 'color', 'meters', 'info', 'error')
+  return [f'{name} : {COLOR[name].name}' for name in names]
 
 
 def _devices_line(room: str) -> str:
@@ -95,6 +111,24 @@ def _coffee_cost(cafe: Caffes) -> tuple[int, int]:
   return 0, 0
 
 
+def _parse_led_color(text: str) -> Value:
+  """Цвет для rgb: имя RGBColor, 0xRGB/0xRRGGBB, 0b0110 или r,g,b."""
+  value = text.strip()
+  for name, member in RGBColor.__members__.items():
+    if name.lower() == value.lower():
+      return member
+  if value.lower().startswith('0x'):
+    return int(value, 16)
+  if value.lower().startswith('0b'):
+    return RGBColor(int(value, 2))
+  if ',' in value:
+    parts = [int(p.strip()) for p in value.split(',')]
+    if len(parts) != 3:
+      raise ValueError('Нужно три числа: r,g,b')
+    return tuple(parts)
+  raise ValueError(f'Не понял цвет: {text}')
+
+
 def _help_text(topic: str) -> str | None:
   """Справка по теме строится из текущего состояния дома."""
   match topic:
@@ -102,6 +136,12 @@ def _help_text(topic: str) -> str | None:
       return 'help [команда] — список команд или справка по команде'
     case 'ttl':
       return 'ttl — показать время жизни; ttl <имя> <секунды> — изменить\n' + '\n'.join(ttl_lines())
+    case 'color':
+      return ('color — показать цвета вывода; color <группа> <COLORS> — изменить\n'
+              + '\n'.join(color_lines()))
+    case 'rgb':
+      return ('rgb <комната> <имя> <цвет> — задать цвет светодиода.\n'
+              'Цвет: имя RGBColor, 0xRGB, 0xRRGGBB, 0b0110 или r,g,b')
     case 'addroom':
       return ('addroom <имя> <тип> — добавить комнату.\n'
               'Типы: ' + ', '.join(Rooms.get_values()) + '\n'
@@ -128,6 +168,17 @@ def _help_text(topic: str) -> str | None:
       if machine is not None:
         beans, milk = machine.ingredients
         lines.append(f'Остатки: зерна: {beans}, молоко: {milk} мл')
+      lines += ['', coffe.device_help()]   # и подробности самого устройства
+      return '\n'.join(lines)
+    case 'rgb_led':
+      lines = ['rgb_led — 16 битовых цветов; rgb <комната> <имя> <цвет>',
+               'Палитра:']
+      for name, member in RGBColor.__members__.items():
+        if len(name) == 1:            # битовые алиасы B/G/R/A не показываем
+          continue
+        r, g, b = rgb_from_flag(member)
+        lines.append(f'  {name:<14} {r:3d}, {g:3d}, {b:3d}')
+      lines += ['', rgb_led.device_help()]
       return '\n'.join(lines)
     case 'setpower':
       return 'setpower <комната> <имя> <ватты> — задать мощность (чайник и др.)'
@@ -138,11 +189,13 @@ def _help_text(topic: str) -> str | None:
     case 'show':
       return 'show — показать комнаты и устройства (псевдотаблица)'
     case 'status':
-      return 'status — показать комнаты и устройства'
+      return 'status — показать устройства без колонок комната/тип (упрощённый show)'
     case 'dbg':
       return 'dbg — включить/выключить фоновые логи'
     case 'exit':
       return 'exit — выйти из терминала'
+    case _ if topic in F.get_keys():
+      return F._db[F._resolve_key(topic)].device_help()
     case _:
       return None
 
@@ -152,11 +205,11 @@ def emit_help(term: Terminal, topic: str | None) -> None:
   term.clear_pinned()
   if topic is None:
     lines = ['Команды: ' + ', '.join(HELP_TOPICS), 'help <команда> — подробности']
-    color = COLORS.BrightCyan
+    color = color_for('help')
   else:
     text = _help_text(topic)
     lines = (text or f'Нет справки по "{topic}"').splitlines()
-    color = COLORS.BrightCyan if text else COLORS.Red
+    color = color_for('help') if text else color_for('error')
   term.frame(lines, color, ttl=ttl_for('help'), pin=True)
 
 
@@ -243,11 +296,26 @@ def handle(cmd_lower: str, term: Terminal) -> bool:
       case ['help', topic]:
         emit_help(term, topic)
       case ['show']:
-        for line in appart.render():
-          term.write(line, COLORS.White, ttl=ttl_for('show'), pin=True)
+        for line in appart.render(detail=True):
+          term.write(line, color_for('show'), ttl=ttl_for('show'), pin=True)
+      case ['status']:
+        for line in appart.render(detail=False):
+          term.write(line, color_for('status'), ttl=ttl_for('status'), pin=True)
       case ['ttl']:
         for line in ttl_lines():
-          term.write(line, COLORS.BrightCyan, ttl=ttl_for('ttl'), pin=True)
+          term.write(line, color_for('ttl'), ttl=ttl_for('ttl'), pin=True)
+      case ['color']:
+        for line in color_lines():
+          term.write(line, color_for('color'), ttl=ttl_for('color'), pin=True)
+      case ['color', name, color_name]:
+        if name not in COLOR:
+          raise ValueError(f'Нет цвета для группы "{name}"')
+        matches = [m for m in COLORS if m.name.lower() == color_name.lower()]
+        if not matches:
+          raise ValueError(f'Нет ANSI-цвета "{color_name}"')
+        color = matches[0]
+        COLOR[name] = color
+        term.write(f'{name} : {color.name}', COLORS.Green)
       case ['ttl', name, seconds]:
         if name not in TTL:
           raise ValueError(f'Нет TTL для "{name}"')
@@ -262,15 +330,17 @@ def handle(cmd_lower: str, term: Terminal) -> bool:
       case ['delroom', room]:
         appart.delete_room(room)
         term.write(f'Удалена комната: {room}', COLORS.Green)
-      case ['status']:
-        for line in appart.render():
-          term.write(line, COLORS.White)
       case ['setpower', room, name, watts]:
         appart.control(room, name, Verbs.SETPOWER, int(watts))
         term.write(f'Мощность: {watts} Вт', COLORS.Green)
       case ['setvolume', room, name, liters]:
         appart.control(room, name, Verbs.SETVOLUME, float(liters))
         term.write(f'Объём: {liters} л', COLORS.Green)
+      case ['rgb', room, name, value]:
+        color = _parse_led_color(value)
+        appart.control(room, name, Verbs.SETCOLOR, color)
+        _, dev = appart._resolve_device(room, name)
+        term.write(f'Цвет {name}: {dev._extra()}', COLORS.Green)
       case ['meters']:
         for m in appart.meters():
           term.write(str(m), COLORS.White)
@@ -330,9 +400,10 @@ def main() -> None:
       try:
         ok = handle(command.lower(), cap)   # True — команда выполнена, False — exit
       finally:
-        color = COLORS.Red if cap.failed else (cap.color if cap.pin else COLORS.White)
-        ttl = cap.ttl if cap.pin else ttl_for('default')
-        term.frame(cap.lines, color, ttl=ttl, pin=True)
+        words = command.lower().split()
+        cmd = words[0] if words else ''
+        key = 'error' if cap.failed else (cmd if cmd in TTL else 'info')
+        term.frame(cap.lines, color_for(key), ttl=ttl_for(key), pin=True)
       if ok:
         continue
       term.write('Завершение работы...', COLORS.Yellow)

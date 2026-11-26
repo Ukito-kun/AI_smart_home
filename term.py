@@ -261,10 +261,16 @@ class Terminal:
     self.redraw()
     while True:
       key = self.get_key()
-      if key in ('PAGEUP', 'UP'):
-        self.scroll(1)
+      if key == 'PAGEUP':
+        self.scroll(5)          # страница — 5 строк
         continue
-      if key in ('PAGEDOWN', 'DOWN'):
+      if key == 'PAGEDOWN':
+        self.scroll(-5)
+        continue
+      if key == 'UP':
+        self.scroll(1)          # стрелка — 1 строка
+        continue
+      if key == 'DOWN':
         self.scroll(-1)
         continue
       if key in ('\r', '\n'):
