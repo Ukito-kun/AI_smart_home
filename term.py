@@ -25,16 +25,18 @@ else:
 
 
 class COLORS(IntEnum):
-  """16 ANSI-цветов: 0..7 обычные (30..37), 8..15 яркие (90..97)."""
-  Black = 0;         Red = 1;          Green = 2;         Yellow = 3
-  Blue = 4;          Magenta = 5;      Cyan = 6;          White = 7        # 37 — светло-серый
-  BrightBlack = 8;   BrightRed = 9;    BrightGreen = 10;  BrightYellow = 11
-  BrightBlue = 12;   BrightMagenta = 13; BrightCyan = 14; BrightWhite = 15  # 97 — белый
+  """16 ANSI-цветов; имена и биты совпадают с devises.RGBColor (A R G B)."""
+  Black = 0;          Blue = 1;         Green = 2;         Cyan = 3
+  Red = 4;            Magenta = 5;      Yellow = 6;        Grey = 7
+  Light_Grey = 8;     Light_Blue = 9;   Light_Green = 10;  Light_Cyan = 11
+  Light_Red = 12;     Light_Magenta = 13; Light_Yellow = 14; White = 15
 
 
 def _ansi(color: COLORS) -> int:
-  """Перевести COLOR в ANSI-код: 0..7 → 30..37, 8..15 → 90..97."""
-  return 30 + int(color) if color < 8 else 90 + (int(color) - 8)
+  """ANSI-код из битов RGBColor: Red→31, Blue→34, Yellow→33, White→97."""
+  r, g, b = (color >> 2) & 1, (color >> 1) & 1, color & 1
+  base = 90 if color & 8 else 30
+  return base + r + 2 * g + 4 * b
 
 
 def get_term_size() -> tuple[int, int]:
@@ -135,6 +137,8 @@ class Terminal:
 
     pin=True — закрепить над строкой ввода; ttl — время жизни в секундах.
     """
+    if not self._running:
+      return
     code = _ansi(color)
     limit = line_width()
     lines = [f'\033[{code}m{part}\033[0m' for part in wrap_words(text, limit)]
@@ -170,6 +174,33 @@ class Terminal:
       self.default_pinned()
     self._schedule_expiry()
 
+  def write_segments(self, segments: list[tuple[str, COLORS]],
+                     color: COLORS = COLORS.White,
+                     ttl: float | None = None, pin: bool = False) -> None:
+    """Строка из сегментов: каждый сегмент своего цвета, перенос по словам."""
+    if not self._running:
+      return
+    limit = line_width()
+    pieces: list[str] = ['']
+    used = 0
+    for text, segment_color in segments:
+      code = _ansi(segment_color)
+      for part in wrap_words(text, limit):
+        if used + len(part) > limit:
+          pieces.append('')
+          used = 0
+        pieces[-1] += f'\033[{code}m{part}\033[0m'
+        used += len(part)
+    line = ''.join(pieces)
+    with self.lock:
+      if pin:
+        until = time.monotonic() + (ttl if ttl is not None else 30)
+        self.pinned.append((line, until))
+        self._schedule_expiry()
+      else:
+        self.log_lines.append(line)
+      self._redraw_locked()
+
   def frame(self, lines: list[str], color: COLORS = COLORS.White,
             ttl: float | None = None, pin: bool = False) -> None:
     """Нарисовать рамку со всех 4 сторон вокруг строк (ввод + вывод)."""
@@ -182,6 +213,10 @@ class Terminal:
     boxed = [border] + [f'| {s:<{width - 4}} |' for s in parts] + [border]
     for line in boxed:
       self.write(line, color, ttl, pin)
+
+  def fail(self) -> None:
+    """No-op для единообразного интерфейса с Capture."""
+    return None
 
   def clear_pinned(self) -> None:
     """Сразу убрать всю закреплённую справку и перерисовать экран."""

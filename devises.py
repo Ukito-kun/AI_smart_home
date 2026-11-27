@@ -158,6 +158,7 @@ class Devices(Enum):
   KOFFEE = auto();        KETTLE = auto();    RGB_LED = auto()
   BOILER = auto();        STOVE = auto();     HEATER = auto()
   WATER_BOILER = auto()
+  DISHWASHER = auto();    WASHER = auto()
   ELECTRIC_METER = auto();  GAS_METER = auto();  WATER_METER = auto()
   @classmethod
   def get_values(obj: type[Enum]) -> list[str]:
@@ -228,12 +229,18 @@ class F:
   _db: dict[str, type[Devs]] = {}
   _default: dict[str, States] = {}
   _app: dict[str, dict[str, Any]] = {}
-  _clock: Any = None  # VClock для виртуальных суток счётчиков
+  _clock: Any = None       # VClock для виртуальных суток счётчиков
+  _on_change: Any = None   # колбэк перерисовки при смене суток счётчика
 
   @classmethod
   def get_keys(cls: type[F]) -> list[str]:
     """Список зарегистрированных типов устройств."""
     return [h for h in cls._db.keys()]
+
+  @classmethod
+  def device_class(cls: type[F], key: str) -> type[Devs]:
+    """Публичный доступ к классу устройства по ключу (без учёта регистра)."""
+    return cls._db[cls._resolve_key(key)]
 
   @staticmethod
   def _check_placement(cls: type[Devs], room_type: Rooms) -> None:
@@ -356,7 +363,7 @@ class F:
 
     boiler_key = options.pop('boiler', None)
     if boiler_key is not None:
-      options['boiler'] = self._find_device(boiler_key, kind=boiler)  # noqa: F821 — класс ниже
+      options['boiler'] = self._find_device(boiler_key, kind=boiler)  
 
     c = self._db.get(key)(self._app.get(room).get('kind', None), state, room_key=room, **options)
     c._set('_home', self)                      # устройство знает свой дом
@@ -409,6 +416,10 @@ class F:
     """Привязать VClock для учёта виртуальных суток счётчиков."""
     self._clock = clock
 
+  def set_redraw(self, callback: Any) -> None:
+    """Привязать функцию перерисовки экрана (вызывается при смене суток)."""
+    self._on_change = callback
+
   def _current_time(self) -> datetime.datetime:
     """Виртуальное время (или реальное, если часы не привязаны)."""
     if self._clock is not None:
@@ -433,8 +444,11 @@ class F:
       return
     for room_data in self._app.values():
       for dev in room_data['lst'].values():
-        if isinstance(dev, meter) and dev.resource is resource:  # noqa: F821 — класс ниже
+        if isinstance(dev, meter) and dev.resource is resource:  
+          old = dev.daily
           dev.add(amount, self._current_day())
+          if dev.daily < old and self._on_change is not None:  # смена суток
+            self._on_change()
           return
 
   def meters(self, resource: Resource | None = None) -> tuple[Devs, ...]:
@@ -442,7 +456,7 @@ class F:
     out = []
     for room_data in self._app.values():
       for dev in room_data['lst'].values():
-        if isinstance(dev, meter) and (resource is None or dev.resource is resource):  # noqa: F821
+        if isinstance(dev, meter) and (resource is None or dev.resource is resource):
           out.append(dev)
     return tuple(out)
 
@@ -918,8 +932,8 @@ class rgb_led(led):
     return True
 
   def rgb(self, r: int, g: int, b: int) -> bool:
-    """Задать базовый цвет прямой тройкой RGB."""
-    self._set('_base', (r, g, b))
+    """Задать базовый цвет прямой тройкой RGB, каналы в [0;255]."""
+    self._set('_base', tuple(max(0, min(255, c)) for c in (r, g, b)))
     return True
 
   def color_name(self) -> str | None:
@@ -1256,6 +1270,92 @@ class stove(OobjO):
       return f'электро | {self._power:g} Вт'
     return f'газ | {self._gas_flow:g} м³/ч'
 
+@F.reg('dishwasher', ds=States.OFF)
+class dishwasher(OobjO):
+  """Посудомойка: расход воды и электричества при работе."""
+  _device = Devices.DISHWASHER
+  _allowed_rooms = frozenset({Rooms.KITCHEN})
+  _power: float = 1500        # Вт
+  _water_flow: float = 12.0   # л/ч
+
+  def __init__(self, room: Rooms, state: States = States.OFF,
+               room_key: str | None = None, power: float = 1500,
+               water_flow: float = 12.0) -> None:
+    super().__init__(room, state, room_key)
+    self._set('_power', power)
+    self._set('_water_flow', water_flow)
+
+  @property
+  def power(self) -> float:
+    return self._power
+
+  @property
+  def water_flow(self) -> float:
+    return self._water_flow
+
+  def account(self) -> None:
+    """Списать электричество и воду за время работы."""
+    seconds = self._account_elapsed()
+    if self._state is not States.ON:
+      return
+    hours = seconds / 3600
+    self._consume(Resource.ELECTRIC, self._power / 1000 * hours)
+    self._consume(Resource.WATER, self._water_flow * hours)
+
+  def _do_on(self, value: Value = None) -> bool:
+    self.account()
+    return super()._do_on(value)
+
+  def _do_off(self, value: Value = None) -> bool:
+    self.account()
+    return super()._do_off(value)
+
+  def _extra(self) -> str:
+    return f'{self._power:g} Вт | {self._water_flow:g} л/ч'
+
+@F.reg('washer', ds=States.OFF)
+class washer(OobjO):
+  """Стиралка: расход воды и электричества при работе."""
+  _device = Devices.WASHER
+  _allowed_rooms = frozenset({Rooms.BATHROOM})
+  _power: float = 2000        # Вт
+  _water_flow: float = 40.0   # л/ч
+
+  def __init__(self, room: Rooms, state: States = States.OFF,
+               room_key: str | None = None, power: float = 2000,
+               water_flow: float = 40.0) -> None:
+    super().__init__(room, state, room_key)
+    self._set('_power', power)
+    self._set('_water_flow', water_flow)
+
+  @property
+  def power(self) -> float:
+    return self._power
+
+  @property
+  def water_flow(self) -> float:
+    return self._water_flow
+
+  def account(self) -> None:
+    """Списать электричество и воду за время работы."""
+    seconds = self._account_elapsed()
+    if self._state is not States.ON:
+      return
+    hours = seconds / 3600
+    self._consume(Resource.ELECTRIC, self._power / 1000 * hours)
+    self._consume(Resource.WATER, self._water_flow * hours)
+
+  def _do_on(self, value: Value = None) -> bool:
+    self.account()
+    return super()._do_on(value)
+
+  def _do_off(self, value: Value = None) -> bool:
+    self.account()
+    return super()._do_off(value)
+
+  def _extra(self) -> str:
+    return f'{self._power:g} Вт | {self._water_flow:g} л/ч'
+
 class meter(Devs):
   """Счётчик ресурса: накопительный и суточный счётчики."""
   _device = Devices.ELECTRIC_METER
@@ -1373,6 +1473,12 @@ class VClock:
     self._virt_start_time = new_date
     self._real_start_time = time.monotonic()
 
+  def set_date(self, new_date: 'datetime.date') -> None:
+    """Заменить дату, сохранив текущее время суток."""
+    current = self.get_current_time()
+    self._virt_start_time = datetime.datetime.combine(new_date, current.time())
+    self._real_start_time = time.monotonic()
+
   def shift_time(self, delta: datetime.timedelta) -> None:
     """Сдвинуть время вперёд или назад на заданный промежуток."""
     self._virt_start_time += delta
@@ -1461,6 +1567,10 @@ if __name__ == "__main__":
   clock.shift_time(datetime.timedelta(hours=2))
   shift = (clock.get_current_time() - before).total_seconds()
   _check('сдвиг времени на ~2 часа', 7200 <= shift < 7205)
+  clock.set_date(datetime.date(2026, 1, 2))
+  _check('set_date меняет дату', clock.get_current_time().date() == datetime.date(2026, 1, 2))
+  clock.set_time(datetime.datetime(2026, 1, 2, 5, 8, 0))
+  _check('формат времени', str(clock) == '[ 2.1.26 5:08]')
 
   # --- Счётчики ресурсов (создаём до списаний) ---
   home.reg_room('Hall', Rooms.HALLWAY)
@@ -1533,6 +1643,32 @@ if __name__ == "__main__":
   em.add(3.0, datetime.date(2028, 5, 10))
   em.add(4.0, datetime.date(2028, 5, 11))
   _check('счётчик хранит 3 дня', len(em.days) == 3 and em.daily == 4.0)
+
+  # --- Посудомойка и стиралка ---
+  home.reg_room('Bathroom', Rooms.BATHROOM)
+  try:
+    home.create('dishwasher', 'bad', 'Bedroom1')
+  except ValueError:
+    place_ok = True
+  else:
+    place_ok = False
+  _check('посудомойка не в спальне', place_ok)
+  dw = home.create('dishwasher', 'dw', 'Kitchen')
+  wh = home.create('washer', 'wh', 'Bathroom')
+  _check('техника создана', dw.power == 1500 and wh.water_flow == 40.0)
+  before_e = home.meters(Resource.ELECTRIC)[0].total
+  before_w = home.meters(Resource.WATER)[0].total
+  dw._set('_state', States.ON)
+  wh._set('_state', States.ON)
+  past = datetime.datetime.now() - datetime.timedelta(hours=1)
+  dw._set('_last_accounting', past)
+  wh._set('_last_accounting', past)
+  home.tick()
+  dw._set('_state', States.OFF)
+  wh._set('_state', States.OFF)
+  _check('техника списывает воду и электричество',
+         home.meters(Resource.ELECTRIC)[0].total > before_e
+         and home.meters(Resource.WATER)[0].total > before_w)
 
   print('\nИтоговый реестр:')
   home.pr()
